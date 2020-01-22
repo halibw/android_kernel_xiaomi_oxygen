@@ -2028,6 +2028,7 @@
 			snps,usb2-l1-disable;
 			snps,hird-threshold = /bits/ 8 <0x0>;
 			maximum-speed = "super-speed";
+			dr_mode = "otg";
 		};
 
 		qcom,usbbam@7104000 {
