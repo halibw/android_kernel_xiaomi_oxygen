@@ -658,6 +658,7 @@ gen_headers_out_arm64 = [
     "media/msm_fd.h",
     "media/msm_jpeg_dma.h",
     "media/msm_camera.h",
+    "media/msmb_isp.h",
     "misc/cxl.h",
     "misc/fastrpc.h",
     "misc/habanalabs.h",
