@@ -20,8 +20,8 @@
 		gpio-controller;
 		#gpio-cells = <2>;
 		interrupt-controller;
-		interrupt-parent = <&wakegpio>;
 		#interrupt-cells = <2>;
+		wakeup-parent = <&wakegic>;
 
 		pmx-uartconsole {
 			uart_console_active: uart_console_active {
