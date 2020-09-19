@@ -86,8 +86,6 @@ static int syscon_led_probe(struct platform_device *pdev)
 		return -EINVAL;
 	sled->cdev.name =
 		of_get_property(np, "label", NULL) ? : np->name;
-	sled->cdev.default_trigger =
-		of_get_property(np, "linux,default-trigger", NULL);
 
 	state = of_get_property(np, "default-state", NULL);
 	if (state) {
