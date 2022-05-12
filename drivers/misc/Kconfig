@@ -524,6 +524,12 @@ config HISI_HIKEY_USB
 	help
 	  If you say yes here you get support for usb functionality of HiSilicon Hikey Platform.
 
+config GPIO13_RF
+	tristate "setting gpio13 for RF"
+	default n
+	help
+	 Enable this module if dynamically change RF paramaters by monitor status of GPIO13.
+
 source "drivers/misc/c2port/Kconfig"
 source "drivers/misc/eeprom/Kconfig"
 source "drivers/misc/cb710/Kconfig"
