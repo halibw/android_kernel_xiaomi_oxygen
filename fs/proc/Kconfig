@@ -103,3 +103,8 @@ config PROC_CHILDREN
 config PROC_PID_ARCH_STATUS
 	def_bool n
 	depends on PROC_FS
+
+config EXT_HWINFO
+	bool "/proc/hwinfo support"
+	help
+	This is optional and is used to get LCD or Fingerprint hardware information.
