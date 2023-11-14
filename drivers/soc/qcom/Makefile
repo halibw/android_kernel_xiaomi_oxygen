@@ -130,3 +130,5 @@ obj-$(CONFIG_QCOM_CX_IPEAK) += cx_ipeak.o
 obj-$(CONFIG_GNSS_SIRF)		+= gnsssirf/
 obj-$(CONFIG_MSM_SEB) += slate_events_bridge.o
 obj-$(CONFIG_MSM_SEB_RPMSG) += slate_events_bridge_rpmsg.o
+CFLAGS_rpmh-rsc.o := -I$(src)
+obj-$(CONFIG_QCOM_BUS_SCALING) += msm_bus/
