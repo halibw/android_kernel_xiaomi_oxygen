@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 /*
- * Copyright (c) 2016-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2016-2018, The Linux Foundation. All rights reserved.
  */
 
 #undef TRACE_SYSTEM
@@ -14,27 +14,27 @@
 
 TRACE_EVENT(cpu_power_select,
 
-	TP_PROTO(int index, u32 sleep_us, u32 latency, u64 sched_bias),
+	TP_PROTO(int index, u32 sleep_us, u32 latency, u32 next_event_us),
 
-	TP_ARGS(index, sleep_us, latency, sched_bias),
+	TP_ARGS(index, sleep_us, latency, next_event_us),
 
 	TP_STRUCT__entry(
 		__field(int, index)
 		__field(u32, sleep_us)
 		__field(u32, latency)
-		__field(u64, sched_bias)
+		__field(u32, next_event_us)
 	),
 
 	TP_fast_assign(
 		__entry->index = index;
 		__entry->sleep_us = sleep_us;
 		__entry->latency = latency;
-		__entry->sched_bias = sched_bias;
+		__entry->next_event_us = next_event_us;
 	),
 
-	TP_printk("idx:%d sleep_time:%u latency:%u sched_bias:%lu",
+	TP_printk("idx:%d sleep_time:%u latency:%u next_event:%u",
 		__entry->index, __entry->sleep_us, __entry->latency,
-		__entry->sched_bias)
+		__entry->next_event_us)
 );
 
 TRACE_EVENT(cpu_pred_select,
@@ -105,23 +105,23 @@ TRACE_EVENT(cpu_idle_enter,
 
 TRACE_EVENT(cpu_idle_exit,
 
-	TP_PROTO(int index, int ret),
+	TP_PROTO(int index, bool success),
 
-	TP_ARGS(index, ret),
+	TP_ARGS(index, success),
 
 	TP_STRUCT__entry(
 		__field(int, index)
-		__field(int, ret)
+		__field(bool, success)
 	),
 
 	TP_fast_assign(
 		__entry->index = index;
-		__entry->ret = ret;
+		__entry->success = success;
 	),
 
-	TP_printk("idx:%d ret:%d",
+	TP_printk("idx:%d success:%d",
 		__entry->index,
-		__entry->ret)
+		__entry->success)
 );
 
 TRACE_EVENT(cluster_enter,
@@ -132,7 +132,7 @@ TRACE_EVENT(cluster_enter,
 	TP_ARGS(name, index, sync_cpus, child_cpus, from_idle),
 
 	TP_STRUCT__entry(
-		__string(name, name)
+		__field(const char *, name)
 		__field(int, index)
 		__field(unsigned long, sync_cpus)
 		__field(unsigned long, child_cpus)
@@ -140,7 +140,7 @@ TRACE_EVENT(cluster_enter,
 	),
 
 	TP_fast_assign(
-		__assign_str(name, name);
+		__entry->name = name;
 		__entry->index = index;
 		__entry->sync_cpus = sync_cpus;
 		__entry->child_cpus = child_cpus;
@@ -148,7 +148,7 @@ TRACE_EVENT(cluster_enter,
 	),
 
 	TP_printk("cluster_name:%s idx:%d sync:0x%lx child:0x%lx idle:%d",
-		__get_str(name),
+		__entry->name,
 		__entry->index,
 		__entry->sync_cpus,
 		__entry->child_cpus,
@@ -163,7 +163,7 @@ TRACE_EVENT(cluster_exit,
 	TP_ARGS(name, index, sync_cpus, child_cpus, from_idle),
 
 	TP_STRUCT__entry(
-		__string(name, name)
+		__field(const char *, name)
 		__field(int, index)
 		__field(unsigned long, sync_cpus)
 		__field(unsigned long, child_cpus)
@@ -171,7 +171,7 @@ TRACE_EVENT(cluster_exit,
 	),
 
 	TP_fast_assign(
-		__assign_str(name, name);
+		__entry->name = name;
 		__entry->index = index;
 		__entry->sync_cpus = sync_cpus;
 		__entry->child_cpus = child_cpus;
@@ -179,7 +179,7 @@ TRACE_EVENT(cluster_exit,
 	),
 
 	TP_printk("cluster_name:%s idx:%d sync:0x%lx child:0x%lx idle:%d",
-		__get_str(name),
+		__entry->name,
 		__entry->index,
 		__entry->sync_cpus,
 		__entry->child_cpus,
@@ -194,7 +194,7 @@ TRACE_EVENT(cluster_pred_select,
 	TP_ARGS(name, index, sleep_us, latency, pred, pred_us),
 
 	TP_STRUCT__entry(
-		__string(name, name)
+		__field(const char *, name)
 		__field(int, index)
 		__field(u32, sleep_us)
 		__field(u32, latency)
@@ -203,7 +203,7 @@ TRACE_EVENT(cluster_pred_select,
 	),
 
 	TP_fast_assign(
-		__assign_str(name, name);
+		__entry->name = name;
 		__entry->index = index;
 		__entry->sleep_us = sleep_us;
 		__entry->latency = latency;
@@ -212,7 +212,7 @@ TRACE_EVENT(cluster_pred_select,
 	),
 
 	TP_printk("name:%s idx:%d sleep_time:%u latency:%u pred:%d pred_us:%u",
-		__get_str(name), __entry->index, __entry->sleep_us,
+		__entry->name, __entry->index, __entry->sleep_us,
 		__entry->latency, __entry->pred, __entry->pred_us)
 );
 
@@ -224,7 +224,7 @@ TRACE_EVENT(cluster_pred_hist,
 	TP_ARGS(name, idx, resi, sample, tmr),
 
 	TP_STRUCT__entry(
-		__string(name, name)
+		__field(const char *, name)
 		__field(int, idx)
 		__field(u32, resi)
 		__field(u32, sample)
@@ -232,7 +232,7 @@ TRACE_EVENT(cluster_pred_hist,
 	),
 
 	TP_fast_assign(
-		__assign_str(name, name);
+		__entry->name = name;
 		__entry->idx = idx;
 		__entry->resi = resi;
 		__entry->sample = sample;
@@ -240,44 +240,8 @@ TRACE_EVENT(cluster_pred_hist,
 	),
 
 	TP_printk("name:%s idx:%d resi:%u sample:%u tmr:%u",
-		__get_str(name), __entry->idx, __entry->resi,
+		__entry->name, __entry->idx, __entry->resi,
 		__entry->sample, __entry->tmr)
-);
-
-TRACE_EVENT(ipi_wakeup_time,
-
-	TP_PROTO(u64 wakeup),
-
-	TP_ARGS(wakeup),
-
-	TP_STRUCT__entry(
-		__field(u64, wakeup)
-	),
-
-	TP_fast_assign(
-		__entry->wakeup = wakeup;
-	),
-
-	TP_printk("wakeup:%llu", __entry->wakeup)
-);
-
-TRACE_EVENT(pre_pc_cb,
-
-	TP_PROTO(int tzflag),
-
-	TP_ARGS(tzflag),
-
-	TP_STRUCT__entry(
-		__field(int, tzflag)
-	),
-
-	TP_fast_assign(
-		__entry->tzflag = tzflag;
-	),
-
-	TP_printk("tzflag:%d",
-		__entry->tzflag
-	)
 );
 
 #endif

@@ -136,7 +136,7 @@ static inline int get_boot_cpu_id(void)
 	return __boot_cpu_id;
 }
 
-#ifdef CONFIG_QGKI_LPM_IPI_CHECK
+#if defined(CONFIG_SMP)
 DECLARE_PER_CPU(bool, pending_ipi);
 
 static inline bool is_IPI_pending(const struct cpumask *mask)
@@ -155,7 +155,7 @@ static inline bool is_IPI_pending(const struct cpumask *mask)
 {
 	return false;
 }
-#endif /* CONFIG_QGKI_LPM_IPI_CHECK */
+#endif /* CONFIG_SMP */
 
 #else /* !SMP */
 

@@ -770,10 +770,18 @@ void __init smp_prepare_cpus(unsigned int max_cpus)
 
 void (*__smp_cross_call)(const struct cpumask *, unsigned int);
 
+static void (*__smp_update_ipi_history_cb)(int cpu);
+
 void __init set_smp_cross_call(void (*fn)(const struct cpumask *, unsigned int))
 {
 	__smp_cross_call = fn;
 }
+
+void set_update_ipi_history_callback(void (*fn)(int))
+{
+        __smp_update_ipi_history_cb = fn;
+}
+EXPORT_SYMBOL_GPL(set_update_ipi_history_callback);
 
 static const char *ipi_types[NR_IPI] __tracepoint_string = {
 #define S(x,s)	[x] = s
@@ -990,7 +998,9 @@ void handle_IPI(int ipinr, struct pt_regs *regs)
 
 void smp_send_reschedule(int cpu)
 {
-	update_ipi_history(cpu);
+	BUG_ON(cpu_is_offline(cpu));
+	if (__smp_update_ipi_history_cb)
+                __smp_update_ipi_history_cb(cpu);
 	smp_cross_call(cpumask_of(cpu), IPI_RESCHEDULE);
 }
 

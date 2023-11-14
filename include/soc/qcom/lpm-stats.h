@@ -1,15 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 /*
- * Copyright (c) 2014-2015,2017,2019-2020 The Linux Foundation. All rights reserved.
+ * Copyright (c) 2014-2015,2017 The Linux Foundation. All rights reserved.
  */
 
 #ifndef __ARCH_ARM_MACH_MSM_LPM_STATS_H
 #define __ARCH_ARM_MACH_MSM_LPM_STATS_H
-
-#include <linux/cpumask.h>
-#include <linux/err.h>
-#include <linux/types.h>
 
 struct lpm_stats;
 
@@ -33,6 +29,8 @@ struct lpm_stats {
 	int64_t sleep_time;
 	bool is_cpu;
 };
+
+
 
 #ifdef CONFIG_MSM_IDLE_STATS
 struct lpm_stats *lpm_stats_config_level(const char *name,
