@@ -3094,6 +3094,7 @@ EXPORT_SYMBOL_GPL(regulator_list_hardware_vsel);
 int regulator_list_corner_voltage(struct regulator *regulator, int corner)
 {
 	struct regulator_dev *rdev = regulator->rdev;
+	struct ww_acquire_ctx ww_ctx;
 	int ret;
 
 	if (corner < rdev->constraints->min_uV ||
@@ -3101,9 +3102,9 @@ int regulator_list_corner_voltage(struct regulator *regulator, int corner)
 	    !rdev->desc->ops->list_corner_voltage)
 		return -EINVAL;
 
-	mutex_lock(&rdev->mutex);
+	regulator_lock_dependent(rdev, &ww_ctx);
 	ret = rdev->desc->ops->list_corner_voltage(rdev, corner);
-	mutex_unlock(&rdev->mutex);
+	regulator_unlock_dependent(rdev, &ww_ctx);
 
 	return ret;
 }
