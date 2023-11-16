@@ -385,7 +385,9 @@ void a6xx_cx_regulator_disable_wait(struct regulator *reg,
 	if (!__disable_cx_regulator_wait(reg, device, timeout)) {
 		dev_err(device->dev, "GPU CX wait timeout. Dumping CX votes:\n");
 		/* Dump the cx regulator consumer list */
+#if defined(CONFIG_COMMON_CLK)
 		qcom_clk_dump(NULL, reg, false);
+#endif
 	}
 
 	if (ADRENO_QUIRK(adreno_dev, ADRENO_QUIRK_CX_GDSC))

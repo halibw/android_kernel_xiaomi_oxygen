@@ -8,7 +8,7 @@ struct clk_hw;
 struct device;
 struct of_phandle_args;
 
-#if defined(CONFIG_OF) && defined(CONFIG_COMMON_CLK)
+#if defined(CONFIG_OF)
 struct clk_hw *of_clk_get_hw(struct device_node *np,
 				    int index, const char *con_id);
 #else /* !CONFIG_COMMON_CLK || !CONFIG_OF */
@@ -25,6 +25,9 @@ struct clk_hw *clk_find_hw(const char *dev_id, const char *con_id);
 struct clk *clk_hw_create_clk(struct device *dev, struct clk_hw *hw,
 			      const char *dev_id, const char *con_id);
 void __clk_put(struct clk *clk);
+
+/* Debugfs API to print the enabled clocks */
+void clock_debug_print_enabled(void);
 
 #else
 /* All these casts to avoid ifdefs in clkdev... */

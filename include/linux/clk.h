@@ -201,11 +201,11 @@ static inline long clk_get_phase(struct clk *clk)
 	return -ENOTSUPP;
 }
 
-static inline int clk_set_duty_cycle(struct clk *clk, unsigned int num,
+/*static inline int clk_set_duty_cycle(struct clk *clk, unsigned int num,
 				     unsigned int den)
 {
 	return -ENOTSUPP;
-}
+}*/
 
 static inline unsigned int clk_get_scaled_duty_cycle(struct clk *clk,
 						     unsigned int scale)
@@ -331,7 +331,6 @@ int __must_check clk_bulk_get(struct device *dev, int num_clks,
  */
 int __must_check clk_bulk_get_all(struct device *dev,
 				  struct clk_bulk_data **clks);
-
 /**
  * clk_bulk_get_optional - lookup and obtain a number of references to clock producer
  * @dev: device for clock "consumer"
@@ -844,11 +843,13 @@ static inline int __must_check clk_bulk_get_optional(struct device *dev,
 	return 0;
 }
 
+#if defined(CONFIG_COMMON_CLK)
 static inline int __must_check clk_bulk_get_all(struct device *dev,
 					 struct clk_bulk_data **clks)
 {
 	return 0;
 }
+#endif
 
 static inline struct clk *devm_clk_get(struct device *dev, const char *id)
 {
@@ -917,7 +918,6 @@ static inline void clk_bulk_put(int num_clks, struct clk_bulk_data *clks) {}
 static inline void clk_bulk_put_all(int num_clks, struct clk_bulk_data *clks) {}
 
 static inline void devm_clk_put(struct device *dev, struct clk *clk) {}
-
 
 static inline int clk_rate_exclusive_get(struct clk *clk)
 {
@@ -1071,7 +1071,7 @@ static inline struct clk *clk_get_optional(struct device *dev, const char *id)
 	return clk;
 }
 
-#if defined(CONFIG_OF) && defined(CONFIG_COMMON_CLK)
+#if defined(CONFIG_OF)
 struct clk *of_clk_get(struct device_node *np, int index);
 struct clk *of_clk_get_by_name(struct device_node *np, const char *name);
 struct clk *of_clk_get_from_provider(struct of_phandle_args *clkspec);
@@ -1090,12 +1090,4 @@ static inline struct clk *of_clk_get_from_provider(struct of_phandle_args *clksp
 	return ERR_PTR(-ENOENT);
 }
 #endif
-
-#ifdef CONFIG_COMMON_CLK_QCOM_DEBUG
-/* Debugfs API to print the enabled clocks */
-void clock_debug_print_enabled(void);
-#else
-static inline void clock_debug_print_enabled(void){}
-#endif
-
 #endif
