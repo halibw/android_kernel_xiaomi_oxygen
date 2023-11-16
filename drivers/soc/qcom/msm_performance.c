@@ -956,14 +956,23 @@ static int splh_notif, splh_init_done, plh_log_level;
 static int set_plh_log_level(const char *buf, const struct kernel_param *kp)
 {
 	int ret, log_val_backup;
+#ifdef CONFIG_QTI_SCMI_PLH_PROTOCOL
 	struct scmi_plh_vendor_ops *ops;
+#endif
 
+#ifdef CONFIG_QTI_SCMI_PLH_PROTOCOL
 	if (!plh_handle || !plh_handle->plh_ops) {
 		pr_err("msm_perf: plh scmi handle or vendor ops null\n");
 		return -EINVAL;
 	}
 
 	ops = plh_handle->plh_ops;
+#else
+	if (!plh_handle) {
+                pr_err("msm_perf: plh scmi handle or vendor ops null\n");
+                return -EINVAL;
+        }
+#endif
 
 	log_val_backup = plh_log_level;
 
@@ -973,6 +982,7 @@ static int set_plh_log_level(const char *buf, const struct kernel_param *kp)
 		return ret;
 	}
 
+#ifdef CONFIG_QTI_SCMI_PLH_PROTOCOL
 	plh_log_level = clamp(plh_log_level, PLH_MIN_LOG_LEVEL, PLH_MAX_LOG_LEVEL);
 	ret = ops->set_plh_log_level(plh_handle, plh_log_level);
 	if (ret < 0) {
@@ -980,6 +990,7 @@ static int set_plh_log_level(const char *buf, const struct kernel_param *kp)
 		pr_err("msm_perf: setting new plh_log_level failed, ret=%d\n", ret);
 		return ret;
 	}
+#endif
 	return 0;
 }
 
@@ -991,15 +1002,26 @@ module_param_cb(plh_log_level, &param_ops_plh_log_level, &plh_log_level, 0644);
 
 static int init_splh_notif(const char *buf)
 {
-	int i, j, ret;
+	int i, j;
+
+#ifdef CONFIG_QTI_SCMI_PLH_PROTOCOL
+	int ret;
+#endif
 	u16 tmp[SPLH_INIT_IPC_FREQ_TBL_PARAMS] = {0};
 	u16 *ptmp = tmp, ntokens, nfps, n_ipc_freq_pair, tmp_valid_len = 0;
 	const char *cp, *cp1;
+#ifdef CONFIG_QTI_SCMI_PLH_PROTOCOL
 	struct scmi_plh_vendor_ops *ops;
+#endif
 
+#ifdef CONFIG_QTI_SCMI_PLH_PROTOCOL
 	/* buf contains the init info from user */
 	if (buf == NULL || !plh_handle || !plh_handle->plh_ops)
 		return -EINVAL;
+#else
+	if (buf == NULL || !plh_handle)
+		return -EINVAL;
+#endif
 
 	cp = buf;
 	ntokens = 0;
@@ -1073,10 +1095,12 @@ static int init_splh_notif(const char *buf)
 		return -EINVAL;
 	}
 
+#ifdef CONFIG_QTI_SCMI_PLH_PROTOCOL
 	ops = plh_handle->plh_ops;
 	ret = ops->init_splh_ipc_freq_tbl(plh_handle, tmp, tmp_valid_len);
 	if (ret < 0)
 		return -EINVAL;
+#endif
 
 	pr_info("msm_perf: nfps=%hu n_ipc_freq_pair=%hu last_freq_val=%hu len=%hu\n",
 		nfps, n_ipc_freq_pair, *--ptmp, tmp_valid_len);
@@ -1086,8 +1110,10 @@ static int init_splh_notif(const char *buf)
 
 static void activate_splh_notif(void)
 {
+#ifdef CONFIG_QTI_SCMI_PLH_PROTOCOL
 	int ret;
 	struct scmi_plh_vendor_ops *ops;
+
 	/* received event notification here */
 	if (!plh_handle || !plh_handle->plh_ops) {
 		pr_err("msm_perf: splh not supported\n");
@@ -1104,6 +1130,12 @@ static void activate_splh_notif(void)
 		pr_err("msm_perf: splh start or stop failed, ret=%d\n", ret);
 		return;
 	}
+#else
+        if (!plh_handle) {
+                pr_err("msm_perf: splh not supported\n");
+                return;
+        }
+#endif
 }
 
 static int set_splh_notif(const char *buf, const struct kernel_param *kp)
