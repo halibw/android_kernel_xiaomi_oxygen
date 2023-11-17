@@ -368,32 +368,21 @@ static void print_boot_stats(void)
 		mpm_counter_freq);
 }
 
-static int __init boot_stats_init(void)
+int boot_stats_init(void)
 {
-	int ret;
+        int ret;
 
-	ret = mpm_parse_dt();
-	if (ret < 0)
-		return -ENODEV;
+        ret = mpm_parse_dt();
+        if (ret < 0)
+                return -ENODEV;
 
-	print_boot_stats();
-	if (boot_marker_enabled()) {
-		ret = init_bootkpi();
-		if (ret) {
-			pr_err("boot_stats: BootKPI init failed %d\n");
-			return ret;
-		}
-#ifdef CONFIG_QGKI_MSM_BOOT_TIME_MARKER
-		set_bootloader_stats();
-#endif
-	} else {
-		iounmap(boot_stats);
-		iounmap(mpm_counter_base);
-	}
+        print_boot_stats();
 
-	return 0;
+        iounmap(boot_stats);
+        iounmap(mpm_counter_base);
+
+        return 0;
 }
-subsys_initcall(boot_stats_init);
 
 static void __exit boot_stats_exit(void)
 {
