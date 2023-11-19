@@ -69,7 +69,7 @@ void mdss_reg_dump(void __iomem *base, u32 length, const char *prefix,
 } /* mdss_reg_dump */
 EXPORT_SYMBOL(mdss_reg_dump);
 
-static struct resource *msm_mdss_get_res_byname(struct platform_device *pdev,
+struct resource *msm_mdss_get_res_byname(struct platform_device *pdev,
 	unsigned int type, const char *name)
 {
 	struct resource *res = NULL;
