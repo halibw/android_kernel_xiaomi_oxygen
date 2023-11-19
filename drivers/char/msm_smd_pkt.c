@@ -200,7 +200,8 @@ static int smd_pkt_rpdev_cb(struct rpmsg_device *rpdev, void *buf, int len,
 	return 0;
 }
 
-static int smd_pkt_rpdev_sigs(struct rpmsg_device *rpdev, u32 old, u32 new)
+static int smd_pkt_rpdev_sigs(struct rpmsg_device *rpdev, void *priv,
+		u32 old, u32 new)
 {
 	struct device_driver *drv = rpdev->dev.driver;
 	struct rpmsg_driver *rpdrv = drv_to_rpdrv(drv);
@@ -230,34 +231,29 @@ static int smd_pkt_rpdev_sigs(struct rpmsg_device *rpdev, u32 old, u32 new)
 static int smd_pkt_tiocmset(struct smd_pkt_dev *smd_pkt_devp, unsigned int cmd,
 				unsigned long arg)
 {
-	u32 lsigs, rsigs, val;
+	u32 set, clear, val;
 	int ret;
 
 	ret = get_user(val, (u32 *)arg);
 	if (ret)
 		return ret;
 
-	ret = rpmsg_get_sigs(smd_pkt_devp->rpdev->ept, &lsigs, &rsigs);
-	if (ret < 0) {
-		SMD_PKT_ERR("Get signals failed[%d]\n", ret);
-		return ret;
-	}
-
+	set = clear = 0;
 	switch (cmd) {
 	case TIOCMBIS:
-		lsigs |= val;
+		set = val;
 		break;
 	case TIOCMBIC:
-		lsigs &= ~val;
+		clear = val;
 		break;
 	case TIOCMSET:
-		lsigs = val;
+		set = val;
+		clear = ~val;
 		break;
 	}
 
-	return rpmsg_set_sigs(smd_pkt_devp->rpdev->ept, lsigs);
-	SMD_PKT_INFO("sigs[0x%x] ret[%d]\n", lsigs, ret);
-	return ret;
+	SMD_PKT_INFO("sigs[0x%x] ret[%d]\n", set, clear);
+	return rpmsg_set_signals(smd_pkt_devp->rpdev->ept, set, clear);
 }
 
 /**
@@ -275,7 +271,7 @@ static long smd_pkt_ioctl(struct file *file, unsigned int cmd,
 {
 	struct smd_pkt_dev *smd_pkt_devp;
 	unsigned long flags;
-	u32 lsigs, rsigs, resetsigs;
+	u32 resetsigs;
 	int ret;
 
 	smd_pkt_devp = file->private_data;
@@ -317,9 +313,9 @@ static long smd_pkt_ioctl(struct file *file, unsigned int cmd,
 		}
 		spin_unlock_irqrestore(&smd_pkt_devp->queue_lock, flags);
 
-		ret = rpmsg_get_sigs(smd_pkt_devp->rpdev->ept, &lsigs, &rsigs);
-		if (!ret)
-			ret = put_user(rsigs | resetsigs,
+		ret = rpmsg_get_signals(smd_pkt_devp->rpdev->ept);
+		if (ret >= 0)
+			ret = put_user(ret,
 				       (uint32_t __user *)arg);
 		break;
 	case TIOCMSET:
