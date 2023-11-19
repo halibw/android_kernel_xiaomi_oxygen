@@ -74,7 +74,7 @@ config GKI_HIDDEN_GPIO_CONFIGS
 config GKI_HIDDEN_QCOM_CONFIGS
 	bool "Hidden QCOM configs needed for GKI"
 	select QCOM_SMEM_STATE
-	select QCOM_GDSC if (ARCH_QCOM)
+	select COMMON_CLK_MSM if (ARCH_QCOM)
 	select IOMMU_IO_PGTABLE_LPAE if (ARCH_QCOM)
 
 	help
