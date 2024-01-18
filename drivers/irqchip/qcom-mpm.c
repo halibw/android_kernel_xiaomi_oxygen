@@ -48,7 +48,6 @@
 #define QCOM_MPM_REG_WIDTH  DIV_ROUND_UP(num_mpm_irqs, 32)
 #define MPM_REGISTER(reg, index) ((reg * QCOM_MPM_REG_WIDTH + index + 2) * (4))
 #define GPIO_NO_WAKE_IRQ	~0U
-#define MPM_NO_PARENT_IRQ	~0U
 
 struct msm_mpm_device_data {
 	struct device *dev;
@@ -59,48 +58,27 @@ struct msm_mpm_device_data {
 	struct irq_domain *gpio_chip_domain;
 };
 
+static int msm_pm_sleep_time_override;
 static int num_mpm_irqs = 64;
+module_param_named(sleep_time_override,
+	msm_pm_sleep_time_override, int, 0664);
 static struct msm_mpm_device_data msm_mpm_dev_data;
 static unsigned int *mpm_to_irq;
 static DEFINE_SPINLOCK(mpm_lock);
-
-static irq_hw_number_t get_parent_hwirq(struct irq_domain *d,
-						irq_hw_number_t hwirq)
-{
-	struct mpm_pin *mpm_data = NULL;
-	int i = 0;
-
-	if (!d)
-		return GPIO_NO_WAKE_IRQ;
-
-	if (d->host_data) {
-		mpm_data = d->host_data;
-		for (i = 0; (mpm_data[i].pin >= 0); i++) {
-			if (mpm_data[i].pin == hwirq)
-				return mpm_data[i].hwirq;
-		}
-	}
-	return GPIO_NO_WAKE_IRQ;
-}
 
 static void msm_get_mpm_pin(struct irq_data *d, int *mpm_pin, bool is_mpmgic)
 {
 	struct mpm_pin *mpm_data = NULL;
 	int i = 0, j = 0;
-	irq_hw_number_t hwirq;
 
-	if (!d || !d->domain)
+	if (!d)
 		return;
 
 	if (is_mpmgic && d->domain->host_data) {
 		mpm_data = d->domain->host_data;
-		hwirq = get_parent_hwirq(d->domain, d->hwirq);
-		if (hwirq == GPIO_NO_WAKE_IRQ)
-			return;
-
 		for (i = 0; (mpm_data[i].pin >= 0) &&
 				(j < MAX_MPM_PIN_PER_IRQ); i++) {
-			if (mpm_data[i].hwirq == hwirq) {
+			if (mpm_data[i].hwirq == d->hwirq) {
 				mpm_pin[j] = mpm_data[i].pin;
 				mpm_to_irq[mpm_data[i].pin] = d->irq;
 				j++;
@@ -267,31 +245,16 @@ static int msm_mpm_gic_chip_set_type(struct irq_data *d, unsigned int type)
 	return irq_chip_set_type_parent(d, type);
 }
 
-int msm_mpm_gic_chip_set_affinity(struct irq_data *data,
-				 const struct cpumask *dest, bool force)
-{
-	data = data->parent_data;
-	if (data->chip->irq_set_affinity)
-		return data->chip->irq_set_affinity(data, dest, force);
-
-	return -ENXIO;
-}
-
-void msm_mpm_gic_chip_eoi(struct irq_data *data)
-{
-	data = data->parent_data;
-	data->chip->irq_eoi(data);
-}
-
 static struct irq_chip msm_mpm_gic_chip = {
 	.name		= "mpm-gic",
-	.irq_eoi	= msm_mpm_gic_chip_eoi,
+	.irq_eoi	= irq_chip_eoi_parent,
 	.irq_mask	= msm_mpm_gic_chip_mask,
 	.irq_disable	= msm_mpm_gic_chip_mask,
 	.irq_unmask	= msm_mpm_gic_chip_unmask,
+	.irq_retrigger	= irq_chip_retrigger_hierarchy,
 	.irq_set_type	= msm_mpm_gic_chip_set_type,
 	.flags		= IRQCHIP_MASK_ON_SUSPEND | IRQCHIP_SKIP_SET_WAKE,
-	.irq_set_affinity	= msm_mpm_gic_chip_set_affinity,
+	.irq_set_affinity	= irq_chip_set_affinity_parent,
 };
 
 static struct irq_chip msm_mpm_gpio_chip = {
@@ -301,6 +264,7 @@ static struct irq_chip msm_mpm_gpio_chip = {
 	.irq_unmask	= msm_mpm_gpio_chip_unmask,
 	.irq_set_type	= msm_mpm_gpio_chip_set_type,
 	.flags		= IRQCHIP_MASK_ON_SUSPEND | IRQCHIP_SKIP_SET_WAKE,
+	.irq_retrigger          = irq_chip_retrigger_hierarchy,
 };
 
 static int msm_mpm_gpio_chip_translate(struct irq_domain *d,
@@ -337,40 +301,49 @@ static int msm_mpm_gpio_chip_alloc(struct irq_domain *domain,
 
 	return 0;
 }
-static int msm_mpm_gpio_chip_match(struct irq_domain *d,
-				struct device_node *node,
-				enum irq_domain_bus_token bus_token)
-{
-	return (bus_token == DOMAIN_BUS_WAKEUP);
-}
-
-static int msm_mpm_gpio_chip_select(struct irq_domain *d,
-				struct irq_fwspec  *node,
-				enum irq_domain_bus_token bus_token)
-{
-	return (bus_token == DOMAIN_BUS_WAKEUP);
-}
 
 static const struct irq_domain_ops msm_mpm_gpio_chip_domain_ops = {
 	.translate	= msm_mpm_gpio_chip_translate,
 	.alloc		= msm_mpm_gpio_chip_alloc,
 	.free		= irq_domain_free_irqs_common,
-	.match		= msm_mpm_gpio_chip_match,
-	.select		= msm_mpm_gpio_chip_select,
 };
 
 static int msm_mpm_gic_chip_translate(struct irq_domain *d,
-		struct irq_fwspec *fwspec,
-		unsigned long *hwirq,
-		unsigned int *type)
+					struct irq_fwspec *fwspec,
+					unsigned long *hwirq,
+					unsigned int *type)
 {
 	if (is_of_node(fwspec->fwnode)) {
+		if (fwspec->param_count < 3)
+			return -EINVAL;
+
+		switch (fwspec->param[0]) {
+		case 0:			/* SPI */
+			*hwirq = fwspec->param[1] + 32;
+			break;
+		case 1:			/* PPI */
+			*hwirq = fwspec->param[1] + 16;
+			break;
+		case GIC_IRQ_TYPE_LPI:	/* LPI */
+			*hwirq = fwspec->param[1];
+			break;
+		default:
+			return -EINVAL;
+		}
+
+		*type = fwspec->param[2] & IRQ_TYPE_SENSE_MASK;
+		return 0;
+	}
+
+	if (is_fwnode_irqchip(fwspec->fwnode)) {
 		if (fwspec->param_count != 2)
 			return -EINVAL;
+
 		*hwirq = fwspec->param[0];
 		*type = fwspec->param[1];
 		return 0;
 	}
+
 	return -EINVAL;
 }
 
@@ -381,7 +354,7 @@ static int msm_mpm_gic_chip_alloc(struct irq_domain *domain,
 {
 	struct irq_fwspec *fwspec = data;
 	struct irq_fwspec parent_fwspec;
-	irq_hw_number_t hwirq, parent_hwirq;
+	irq_hw_number_t hwirq;
 	unsigned int type;
 	int  ret;
 
@@ -392,16 +365,8 @@ static int msm_mpm_gic_chip_alloc(struct irq_domain *domain,
 	irq_domain_set_hwirq_and_chip(domain, virq, hwirq,
 						&msm_mpm_gic_chip, NULL);
 
-	parent_hwirq = get_parent_hwirq(domain, hwirq);
-	if (parent_hwirq == MPM_NO_PARENT_IRQ)
-		return 0;
-
-	parent_fwspec.fwnode      = domain->parent->fwnode;
-	parent_fwspec.param_count = 3;
-	parent_fwspec.param[0]    = 0;
-	parent_fwspec.param[1]    = parent_hwirq;
-	parent_fwspec.param[2]    = type;
-
+	parent_fwspec = *fwspec;
+	parent_fwspec.fwnode = domain->parent->fwnode;
 	return irq_domain_alloc_irqs_parent(domain, virq, nr_irqs,
 					    &parent_fwspec);
 }
@@ -419,37 +384,99 @@ static inline void msm_mpm_send_interrupt(void)
 	wmb();
 }
 
-void msm_mpm_timer_write(uint32_t *expiry)
+static inline void msm_mpm_timer_write(uint32_t *expiry)
 {
 	writel_relaxed(expiry[0], msm_mpm_dev_data.mpm_request_reg_base);
 	writel_relaxed(expiry[1], msm_mpm_dev_data.mpm_request_reg_base + 0x4);
 }
 
-void msm_mpm_enter_sleep(struct cpumask *cpumask)
+static void msm_mpm_enter_sleep(struct cpumask *cpumask)
 {
-	int i = 0;
-	struct irq_chip *irq_chip;
-	struct irq_data *irq_data;
+	msm_mpm_send_interrupt();
+	irq_set_affinity(msm_mpm_dev_data.ipc_irq, cpumask);
+}
 
+static void system_pm_exit_sleep(bool success)
+{
+	msm_rpm_exit_sleep();
+}
+
+static u64 us_to_ticks(uint64_t sleep_val)
+{
+	uint64_t sec, nsec;
+	u64 wakeup;
+
+	sec = sleep_val;
+	do_div(sec, USEC_PER_SEC);
+	nsec = sleep_val - sec * USEC_PER_SEC;
+
+	if (nsec > 0) {
+		nsec = nsec * NSEC_PER_USEC;
+		do_div(nsec, NSEC_PER_SEC);
+	}
+
+	sleep_val = sec + nsec;
+
+	wakeup = (u64)sleep_val * ARCH_TIMER_HZ;
+
+	if (sleep_val)
+		wakeup += __arch_counter_get_cntvct();
+	else
+		wakeup = (~0ULL);
+
+	return wakeup;
+}
+
+static int system_pm_update_wakeup(bool from_idle)
+{
+	uint64_t wake_time;
+	uint32_t lo = ~0U, hi = ~0U;
+	u64 wakeup;
+
+	if (unlikely(!from_idle && msm_pm_sleep_time_override)) {
+		wake_time = msm_pm_sleep_time_override * USEC_PER_SEC;
+		wakeup = us_to_ticks(wake_time);
+	} else {
+		/* Read the hardware to get the most accurate value */
+
+		arch_timer_mem_get_cval(&lo, &hi);
+		wakeup = lo;
+		wakeup |= ((uint64_t)(hi) << 32);
+	}
+
+	msm_mpm_timer_write((uint32_t *)&wakeup);
+	trace_mpm_wakeup_time(from_idle, wakeup, __arch_counter_get_cntvct());
+
+	return 0;
+}
+
+static int system_pm_enter_sleep(struct cpumask *mask)
+{
+	int ret = 0, i = 0;
+
+	ret = msm_rpm_enter_sleep(0, mask);
+	if (ret)
+		return ret;
 
 	for (i = 0; i < QCOM_MPM_REG_WIDTH; i++)
 		msm_mpm_write(MPM_REG_STATUS, i, 0);
 
-	msm_mpm_send_interrupt();
+	msm_mpm_enter_sleep(mask);
 
-
-	irq_data = irq_get_irq_data(msm_mpm_dev_data.ipc_irq);
-	if (!irq_data)
-		return;
-
-	irq_chip = irq_data->chip;
-
-	if (!irq_data)
-		return;
-
-	if (cpumask && irq_chip->irq_set_affinity)
-		irq_chip->irq_set_affinity(irq_data, cpumask, true);
+	return ret;
 }
+
+static bool system_pm_sleep_allowed(void)
+{
+	return !msm_rpm_waiting_for_ack();
+}
+
+static struct system_pm_ops pm_ops = {
+	.enter = system_pm_enter_sleep,
+	.exit = system_pm_exit_sleep,
+	.update_wakeup = system_pm_update_wakeup,
+	.sleep_allowed = system_pm_sleep_allowed,
+};
 
 /*
  * Triggered by RPM when system resumes from deep sleep
@@ -544,7 +571,8 @@ static int msm_mpm_init(struct device_node *node)
 		goto set_wake_irq_err;
 	}
 
-	return 0;
+	return register_system_pm_ops(&pm_ops);
+
 set_wake_irq_err:
 	free_irq(dev->ipc_irq, msm_mpm_irq);
 ipc_irq_err:
@@ -557,26 +585,6 @@ reg_base_err:
 
 static const struct of_device_id mpm_gic_chip_data_table[] = {
 	{
-		.compatible = "qcom,mpm-gic-holi",
-		.data = mpm_holi_gic_chip_data,
-	},
-	{
-		.compatible = "qcom,mpm-gic-sdxnightjar",
-		.data = mpm_sdxnightjar_gic_chip_data,
-	},
-	{
-		.compatible = "qcom,mpm-gic-monaco",
-		.data = mpm_monaco_gic_chip_data,
-	},
-	{
-		.compatible = "qcom,mpm-gic-qcs405",
-		.data = mpm_qcs405_gic_chip_data,
-	},
-	{
-		.compatible = "qcom,mpm-gic-blair",
-		.data = mpm_blair_gic_chip_data,
-	},
-	{
 		.compatible = "qcom,mpm-gic-msm8953",
 		.data = mpm_msm8953_gic_chip_data,
 	},
@@ -584,8 +592,18 @@ static const struct of_device_id mpm_gic_chip_data_table[] = {
 };
 MODULE_DEVICE_TABLE(of, mpm_gic_chip_data_table);
 
-static int msm_mpm_irqchip_init(struct device_node *node,
-						struct device_node *parent)
+static const struct of_device_id mpm_gpio_chip_data_table[] = {
+	{
+		.compatible = "qcom,mpm-gpio-msm8953",
+		.data = mpm_msm8953_gpio_chip_data,
+	},
+	{}
+};
+
+MODULE_DEVICE_TABLE(of, mpm_gpio_chip_data_table);
+
+static int __init mpm_gic_chip_init(struct device_node *node,
+					struct device_node *parent)
 {
 	struct irq_domain *parent_domain;
 	const struct of_device_id *id;
@@ -625,14 +643,6 @@ static int msm_mpm_irqchip_init(struct device_node *node,
 	}
 
 	msm_mpm_dev_data.gic_chip_domain->name = "qcom,mpm-gic";
-	msm_mpm_dev_data.gpio_chip_domain = irq_domain_create_linear(
-			of_node_to_fwnode(node), num_mpm_irqs,
-			&msm_mpm_gpio_chip_domain_ops, NULL);
-
-	if (!msm_mpm_dev_data.gpio_chip_domain)
-		return -ENOMEM;
-
-	msm_mpm_dev_data.gpio_chip_domain->name = "qcom,mpm-gpio";
 
 	ret = msm_mpm_init(node);
 	if (!ret)
@@ -644,36 +654,23 @@ mpm_map_err:
 	return ret;
 }
 
-#ifdef MODULE
-static int mpm_driver_probe(struct platform_device *pdev)
+IRQCHIP_DECLARE(mpm_gic_chip, "qcom,mpm-gic", mpm_gic_chip_init);
+
+static int __init mpm_gpio_chip_init(struct device_node *node,
+					struct device_node *parent)
 {
-	struct device_node *node = pdev->dev.of_node, *parent;
+	msm_mpm_dev_data.gpio_chip_domain = irq_domain_create_linear(
+			of_node_to_fwnode(node), num_mpm_irqs,
+			&msm_mpm_gpio_chip_domain_ops, NULL);
 
-	parent = of_irq_find_parent(node);
-	if (!parent) {
-		pr_err("%s(): no parent for mpm-gic\n", node->full_name);
-		return -ENXIO;
-	}
+	if (!msm_mpm_dev_data.gpio_chip_domain)
+		return -ENOMEM;
 
-	return msm_mpm_irqchip_init(node, parent);
+	irq_domain_update_bus_token(msm_mpm_dev_data.gpio_chip_domain,
+							DOMAIN_BUS_WAKEUP);
+	msm_mpm_dev_data.gpio_chip_domain->name = "qcom,mpm-gpio";
 
+	return 0;
 }
-static const struct of_device_id mpm_of_match[] = {
-	{ .compatible = "qcom,mpm" },
-	{},
-};
 
-struct platform_driver mpm_driver = {
-	.probe = mpm_driver_probe,
-	.driver  = {
-		.name   = "qcom-mpm",
-		.of_match_table	= mpm_of_match,
-	},
-};
-
-module_platform_driver(mpm_driver);
-#else
-IRQCHIP_DECLARE(mpm_gpio_chip, "qcom,mpm", msm_mpm_irqchip_init);
-#endif
-MODULE_DESCRIPTION("Qualcomm Technologies, Inc. (QTI) MPM Driver");
-MODULE_LICENSE("GPL v2");
+IRQCHIP_DECLARE(mpm_gpio_chip, "qcom,mpm-gpio", mpm_gpio_chip_init);
