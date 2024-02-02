@@ -5249,7 +5249,6 @@ int mdss_mdp_secure_session_ctrl(unsigned int enable, u64 flags)
 	int ret = 0;
 	uint32_t *sid_info = NULL;
 	struct scm_desc desc;
-	struct qtee_shm shm;
 	bool changed = false;
 
 	mutex_lock(&mdp_sec_ref_cnt_lock);
@@ -5313,7 +5312,7 @@ int mdss_mdp_secure_session_ctrl(unsigned int enable, u64 flags)
 			/* let the driver think smmu is still attached */
 			mdata->iommu_attached = true;
 
-			qtee_shmbridge_flush_shm_buf(&shm);
+			dmac_flush_range(sid_info, sid_info + 1);
 			ret = scm_call2(SCM_SIP_FNID(SCM_SVC_MP,
 				mem_protect_sd_ctrl_id), &desc);
 			if (ret) {
@@ -5333,7 +5332,7 @@ int mdss_mdp_secure_session_ctrl(unsigned int enable, u64 flags)
 			else if (flags & MDP_SECURE_CAMERA_OVERLAY_SESSION)
 				mdata->sec_cam_en = 0;
 
-			qtee_shmbridge_flush_shm_buf(&shm);
+			dmac_flush_range(sid_info, sid_info + 1);
 			ret = scm_call2(SCM_SIP_FNID(SCM_SVC_MP,
 				mem_protect_sd_ctrl_id), &desc);
 			if (ret)
