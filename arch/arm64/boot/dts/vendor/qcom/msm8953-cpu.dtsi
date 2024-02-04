@@ -57,7 +57,7 @@
 			compatible = "arm,cortex-a53","arm,armv8";
 			reg = <0x0>;
 			enable-method = "psci";
-			efficiency = <1024>;
+			capacity-dmips-mhz = <1024>;
 			next-level-cache = <&L2_0>;
 			#cooling-cells = <2>;
 			L2_0: l2-cache {
@@ -81,7 +81,7 @@
 			compatible = "arm,cortex-a53","arm,armv8";
 			enable-method = "psci";
 			reg = <0x1>;
-			efficiency = <1024>;
+			capacity-dmips-mhz = <1024>;
 			next-level-cache = <&L2_0>;
 			#cooling-cells = <2>;
 			L1_I_1: l1-icache {
@@ -99,7 +99,7 @@
 			compatible = "arm,cortex-a53","arm,armv8";
 			enable-method = "psci";
 			reg = <0x2>;
-			efficiency = <1024>;
+			capacity-dmips-mhz = <1024>;
 			next-level-cache = <&L2_0>;
 			#cooling-cells = <2>;
 			L1_I_2: l1-icache {
@@ -117,7 +117,7 @@
 			compatible = "arm,cortex-a53","arm,armv8";
 			enable-method = "psci";
 			reg = <0x3>;
-			efficiency = <1024>;
+			capacity-dmips-mhz = <1024>;
 			next-level-cache = <&L2_0>;
 			#cooling-cells = <2>;
 			L1_I_3: l1-icache {
@@ -135,7 +135,7 @@
 			compatible = "arm,cortex-a53","arm,armv8";
 			enable-method = "psci";
 			reg = <0x100>;
-			efficiency = <1126>;
+			capacity-dmips-mhz = <1126>;
 			next-level-cache = <&L2_1>;
 			#cooling-cells = <2>;
 			L2_1: l2-cache {
@@ -159,7 +159,7 @@
 			compatible = "arm,cortex-a53","arm,armv8";
 			enable-method = "psci";
 			reg = <0x101>;
-			efficiency = <1126>;
+			capacity-dmips-mhz = <1126>;
 			next-level-cache = <&L2_1>;
 			#cooling-cells = <2>;
 			L1_I_101: l1-icache {
@@ -177,7 +177,7 @@
 			compatible = "arm,cortex-a53","arm,armv8";
 			enable-method = "psci";
 			reg = <0x102>;
-			efficiency = <1126>;
+			capacity-dmips-mhz = <1126>;
 			next-level-cache = <&L2_1>;
 			#cooling-cells = <2>;
 			L1_I_102: l1-icache {
@@ -195,7 +195,7 @@
 			compatible = "arm,cortex-a53","arm,armv8";
 			enable-method = "psci";
 			reg = <0x103>;
-			efficiency = <1126>;
+			capacity-dmips-mhz = <1126>;
 			next-level-cache = <&L2_1>;
 			#cooling-cells = <2>;
 			L1_I_103: l1-icache {
