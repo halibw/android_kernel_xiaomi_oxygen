@@ -391,7 +391,11 @@ static irqreturn_t tsens_irq_thread(int irq, void *data)
 				code_to_degc((status &
 				TSENS_SN_STATUS_TEMP_MASK),
 				(tm->sensor + i)));
+#if IS_ENABLED(CONFIG_THERMAL_GOV_LOW_LIMITS)
+			of_thermal_handle_trip(tm->sensor[i].tzd);
+#else
 			of_thermal_handle_trip(tm->dev, tm->sensor[i].tzd);
+#endif
 		}
 	}
 

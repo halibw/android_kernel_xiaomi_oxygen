@@ -271,7 +271,11 @@ static void tsens_therm_fwk_notify(struct work_struct *work)
 			}
 			TSENS_DBG(tmdev, "Calling trip_temp for sensor %d\n",
 					i);
+#if IS_ENABLED(CONFIG_THERMAL_GOV_LOW_LIMITS)
+			of_thermal_handle_trip(tmdev->sensor[i].tzd);
+#else
 			of_thermal_handle_trip(tmdev->dev, tmdev->sensor[i].tzd);
+#endif
 		}
 	}
 	if (tmdev->zeroc_sensor_id != MIN_TEMP_DEF_OFFSET) {
@@ -282,7 +286,11 @@ static void tsens_therm_fwk_notify(struct work_struct *work)
 			return;
 		}
 		TSENS_DBG(tmdev, "Calling trip_temp for sensor %d\n", i);
+#if IS_ENABLED(CONFIG_THERMAL_GOV_LOW_LIMITS)
+		of_thermal_handle_trip(tmdev->zeroc.tzd);
+#else
 		of_thermal_handle_trip(tmdev->dev, tmdev->zeroc.tzd);
+#endif
 	}
 }
 

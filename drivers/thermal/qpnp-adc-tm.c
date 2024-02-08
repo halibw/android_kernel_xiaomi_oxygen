@@ -1486,7 +1486,11 @@ static void notify_adc_tm_fn(struct work_struct *work)
 
 	if (adc_tm->thermal_node) {
 		pr_debug("notifying uspace client\n");
+#ifdef CONFIG_THERMAL_GOV_LOW_LIMITS
+		of_thermal_handle_trip(adc_tm->tz_dev);
+#else
 		of_thermal_handle_trip(chip->dev, adc_tm->tz_dev);
+#endif
 	} else {
 		if (adc_tm->scale_type == SCALE_RBATT_THERM)
 			notify_battery_therm(adc_tm);

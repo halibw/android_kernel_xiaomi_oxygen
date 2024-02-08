@@ -107,7 +107,7 @@ int thermal_zone_get_temp(struct thermal_zone_device *tz, int *temp)
 		if (!ret && *temp < crit_temp)
 			*temp = tz->emul_temperature;
 	}
-#ifdef CONFIG_QTI_THERMAL
+#ifdef CONFIG_THERMAL_GOV_LOW_LIMITS
 	trace_thermal_query_temp(tz, *temp);
 #endif
 	mutex_unlock(&tz->lock);
@@ -143,7 +143,7 @@ void thermal_zone_set_trips(struct thermal_zone_device *tz)
 			high = trip_temp;
 	}
 
-#ifndef CONFIG_QTI_THERMAL
+#ifndef CONFIG_THERMAL_GOV_LOW_LIMITS
 	/* No need to change trip points */
 	if (tz->prev_low_trip == low && tz->prev_high_trip == high)
 		goto exit;
@@ -161,7 +161,7 @@ void thermal_zone_set_trips(struct thermal_zone_device *tz)
 	ret = tz->ops->set_trips(tz, low, high);
 	if (ret)
 		dev_err(&tz->device, "Failed to set trips: %d\n", ret);
-#ifdef CONFIG_QTI_THERMAL
+#ifdef CONFIG_THERMAL_GOV_LOW_LIMITS
 	trace_thermal_set_trip(tz);
 #endif
 
@@ -173,7 +173,11 @@ EXPORT_SYMBOL_GPL(thermal_zone_set_trips);
 void thermal_cdev_update(struct thermal_cooling_device *cdev)
 {
 	struct thermal_instance *instance;
+#ifdef CONFIG_THERMAL_GOV_LOW_LIMITS
+	unsigned long current_target = 0, min_target = ULONG_MAX;
+#else
 	unsigned long target = 0;
+#endif
 
 	mutex_lock(&cdev->lock);
 	/* cooling device is updated*/
@@ -183,6 +187,10 @@ void thermal_cdev_update(struct thermal_cooling_device *cdev)
 	}
 
 	/* Make sure cdev enters the deepest cooling state */
+#ifdef CONFIG_THERMAL_GOV_LOW_LIMITS
+	current_target = cdev->sysfs_cur_state_req;
+	min_target = cdev->sysfs_min_state_req;
+#endif
 	list_for_each_entry(instance, &cdev->thermal_instances, cdev_node) {
 #ifdef CONFIG_QTI_THERMAL
 		if (list_is_first(&instance->cdev_node,
@@ -198,17 +206,40 @@ void thermal_cdev_update(struct thermal_cooling_device *cdev)
 #endif
 		if (instance->target == THERMAL_NO_TARGET)
 			continue;
+#ifdef CONFIG_THERMAL_GOV_LOW_LIMITS
+		if (instance->tz->governor->min_state_throttle) {
+			if (instance->target < min_target)
+				min_target = instance->target;
+		} else {
+			if (instance->target > current_target)
+				current_target = instance->target;
+		}
+#else
 		if (instance->target > target)
 			target = instance->target;
+#endif
 	}
 
+#ifdef CONFIG_THERMAL_GOV_LOW_LIMITS
+	trace_cdev_update_start(cdev);
+	if (!cdev->ops->set_cur_state(cdev, current_target))
+		thermal_cooling_device_stats_update(cdev, current_target);
+	if (cdev->ops->set_min_state)
+		cdev->ops->set_min_state(cdev, min_target);
+#else
 	if (!cdev->ops->set_cur_state(cdev, target))
 		thermal_cooling_device_stats_update(cdev, target);
-
+#endif
 	cdev->updated = true;
 	mutex_unlock(&cdev->lock);
+#ifdef CONFIG_THERMAL_GOV_LOW_LIMITS
+	trace_cdev_update(cdev, current_target, min_target);
+	dev_dbg(&cdev->device, "set to state %lu min state %lu\n",
+				current_target, min_target);
+#else
 	trace_cdev_update(cdev, target);
 	dev_dbg(&cdev->device, "set to state %lu\n", target);
+#endif
 }
 EXPORT_SYMBOL(thermal_cdev_update);
 

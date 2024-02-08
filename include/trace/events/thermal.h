@@ -46,26 +46,47 @@ TRACE_EVENT(thermal_temperature,
 		__entry->temp)
 );
 
+TRACE_EVENT(cdev_update_start,
+
+	TP_PROTO(struct thermal_cooling_device *cdev),
+
+	TP_ARGS(cdev),
+
+	TP_STRUCT__entry(
+		__string(type, cdev->type)
+	),
+
+	TP_fast_assign(
+		__assign_str(type, cdev->type);
+	),
+
+	TP_printk("type=%s update start", __get_str(type))
+);
+
 TRACE_EVENT(cdev_update,
 
-	TP_PROTO(struct thermal_cooling_device *cdev, unsigned long target),
+	TP_PROTO(struct thermal_cooling_device *cdev, unsigned long target,
+		unsigned long min_target),
 
-	TP_ARGS(cdev, target),
+	TP_ARGS(cdev, target, min_target),
 
 	TP_STRUCT__entry(
 		__string(type, cdev->type)
 		__field(unsigned long, target)
+		__field(unsigned long, min_target)
 	),
 
 	TP_fast_assign(
 		__assign_str(type, cdev->type);
 		__entry->target = target;
+		__entry->min_target = min_target;
 	),
 
-	TP_printk("type=%s target=%lu", __get_str(type), __entry->target)
+	TP_printk("type=%s target=%lu", __get_str(type),
+		__entry->target, __entry->min_target)
 );
 
-#ifdef CONFIG_QTI_THERMAL
+#ifdef CONFIG_THERMAL_GOV_LOW_LIMITS
 TRACE_EVENT(thermal_zone_trip,
 
 	TP_PROTO(struct thermal_zone_device *tz, int trip,
