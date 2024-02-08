@@ -547,7 +547,7 @@ static void handle_thermal_trip(struct thermal_zone_device *tz, int trip)
 	 * So, start monitoring again.
 	 */
 	monitor_thermal_zone(tz);
-#ifdef CONFIG_ARCH_MSM8953
+#ifdef CONFIG_THERMAL_GOV_LOW_LIMITS
 	trace_thermal_handle_trip(tz, trip);
 #endif
 }
