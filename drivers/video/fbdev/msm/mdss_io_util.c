@@ -69,7 +69,7 @@ void mdss_reg_dump(void __iomem *base, u32 length, const char *prefix,
 } /* mdss_reg_dump */
 EXPORT_SYMBOL(mdss_reg_dump);
 
-struct resource *msm_mdss_get_res_byname(struct platform_device *pdev,
+static struct resource *msm_mdss_get_res_byname(struct platform_device *pdev,
 	unsigned int type, const char *name)
 {
 	struct resource *res = NULL;
@@ -80,7 +80,6 @@ struct resource *msm_mdss_get_res_byname(struct platform_device *pdev,
 
 	return res;
 } /* msm_mdss_get_res_byname */
-EXPORT_SYMBOL(msm_mdss_get_res_byname);
 
 int msm_mdss_ioremap_byname(struct platform_device *pdev,
 	struct mdss_io_data *io_data, const char *name)
