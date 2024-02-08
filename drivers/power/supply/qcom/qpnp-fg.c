@@ -32,11 +32,12 @@
 #include <linux/module.h>
 #include <linux/ktime.h>
 #include <linux/power_supply.h>
-#include <linux/of_batterydata.h>
 #include <linux/spinlock.h>
 #include <linux/string_helpers.h>
 #include <linux/alarmtimer.h>
 #include <linux/qpnp/qpnp-revid.h>
+
+#include "battery-profile-loader.h"
 
 /* Register offsets */
 
