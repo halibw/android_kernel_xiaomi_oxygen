@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2015-2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2015-2018, The Linux Foundation. All rights reserved.
  */
 
-#include <linux/dma-noncoherent.h>
 #include <linux/kernel.h>
 #include <linux/kref.h>
 #include <linux/slab.h>
 #include <linux/rbtree.h>
-#include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/err.h>
 #include <asm/barrier.h>
@@ -71,7 +69,7 @@ static void msm_iommu_meta_add(struct msm_iommu_meta *meta)
 		else if (meta->buffer > entry->buffer)
 			p = &(*p)->rb_right;
 		else
-			pr_err("%s: dma_buf %pK already exists\n", __func__,
+			pr_err("%s: dma_buf %p already exists\n", __func__,
 			       entry->buffer);
 	}
 
@@ -251,8 +249,7 @@ static inline int __msm_dma_map_sg(struct device *dev, struct scatterlist *sg,
 				dma_sync_sg_for_device(dev, iommu_map->sgl,
 					iommu_map->nents, iommu_map->dir);
 
-			if (dev_is_dma_coherent(dev) ||
-			    (attrs & DMA_ATTR_FORCE_COHERENT))
+			if (is_device_dma_coherent(dev))
 				/*
 				 * Ensure all outstanding changes for coherent
 				 * buffers are applied to the cache before any
@@ -328,7 +325,7 @@ static void msm_iommu_meta_destroy(struct kref *kref)
 						ref);
 
 	if (!list_empty(&meta->iommu_maps)) {
-		WARN(1, "%s: DMA Buffer %pK being destroyed with outstanding iommu mappings!\n",
+		WARN(1, "%s: DMA Buffer %p being destroyed with outstanding iommu mappins!\n",
 		     __func__, meta->buffer);
 	}
 	rb_erase(&meta->node, &iommu_root);
@@ -374,7 +371,7 @@ void msm_dma_unmap_sg_attrs(struct device *dev, struct scatterlist *sgl,
 	mutex_lock(&msm_iommu_map_mutex);
 	meta = msm_iommu_meta_lookup(dma_buf->priv);
 	if (!meta) {
-		WARN(1, "%s: (%pK) was never mapped\n", __func__, dma_buf);
+		WARN(1, "%s: (%p) was never mapped\n", __func__, dma_buf);
 		mutex_unlock(&msm_iommu_map_mutex);
 		goto out;
 
@@ -385,7 +382,7 @@ void msm_dma_unmap_sg_attrs(struct device *dev, struct scatterlist *sgl,
 	iommu_map = msm_iommu_lookup(meta, dev);
 
 	if (!iommu_map) {
-		WARN(1, "%s: (%pK) was never mapped for device  %p\n", __func__,
+		WARN(1, "%s: (%p) was never mapped for device  %p\n", __func__,
 				dma_buf, dev);
 		mutex_unlock(&meta->lock);
 		goto out;
@@ -439,7 +436,6 @@ int msm_dma_unmap_all_for_dev(struct device *dev)
 
 	return ret;
 }
-EXPORT_SYMBOL(msm_dma_unmap_all_for_dev);
 
 /*
  * Only to be called by ION code when a buffer is freed
@@ -466,7 +462,7 @@ void msm_dma_buf_freed(void *buffer)
 		kref_put(&iommu_map->ref, msm_iommu_map_release);
 
 	if (!list_empty(&meta->iommu_maps)) {
-		WARN(1, "%s: DMA buffer %pK destroyed with outstanding iommu mappings\n",
+		WARN(1, "%s: DMA buffer %p destroyed with outstanding iommu mappings\n",
 		     __func__, meta->buffer);
 	}
 
@@ -475,6 +471,3 @@ void msm_dma_buf_freed(void *buffer)
 
 	msm_iommu_meta_put(meta);
 }
-EXPORT_SYMBOL(msm_dma_buf_freed);
-
-MODULE_LICENSE("GPL v2");

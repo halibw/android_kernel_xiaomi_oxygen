@@ -87,7 +87,7 @@ DEFINE_EVENT(iommu_device_event, detach_device_from_domain,
 
 TRACE_EVENT(map,
 
-	TP_PROTO(struct msm_iommu_domain *domain, unsigned long iova,
+	TP_PROTO(struct iommu_domain *domain, unsigned long iova,
 		 phys_addr_t paddr, size_t size, int prot),
 
 	TP_ARGS(domain, iova, paddr, size, prot),
@@ -116,8 +116,8 @@ TRACE_EVENT(map,
 
 TRACE_EVENT(unmap,
 
-	TP_PROTO(struct msm_iommu_domain *domain, unsigned long iova,
-		 size_t size, size_t unmapped_size),
+	TP_PROTO(struct iommu_domain *domain, unsigned long iova, size_t size,
+			size_t unmapped_size),
 
 	TP_ARGS(domain, iova, size, unmapped_size),
 
@@ -143,8 +143,8 @@ TRACE_EVENT(unmap,
 
 TRACE_EVENT(map_sg,
 
-	TP_PROTO(struct msm_iommu_domain *domain, unsigned long iova,
-		 size_t size, int prot),
+	TP_PROTO(struct iommu_domain *domain, unsigned long iova, size_t size,
+		int prot),
 
 	TP_ARGS(domain, iova, size, prot),
 
@@ -200,6 +200,66 @@ DEFINE_EVENT(iommu_error, io_page_fault,
 
 	TP_ARGS(dev, iova, flags)
 );
+
+DECLARE_EVENT_CLASS(iommu_tlbi,
+
+	TP_PROTO(struct device *dev, u64 time),
+
+	TP_ARGS(dev, time),
+
+	TP_STRUCT__entry(
+		__string(device, dev_name(dev))
+		__field(u64, time)
+	),
+
+	TP_fast_assign(
+		__assign_str(device, dev_name(dev));
+		__entry->time = time;
+	),
+
+	TP_printk("IOMMU:%s %lld us",
+			__get_str(device), __entry->time
+	)
+);
+
+DEFINE_EVENT(iommu_tlbi, tlbi_start,
+
+	TP_PROTO(struct device *dev, u64 time),
+
+	TP_ARGS(dev, time)
+);
+
+DEFINE_EVENT(iommu_tlbi, tlbi_end,
+
+	TP_PROTO(struct device *dev, u64 time),
+
+	TP_ARGS(dev, time)
+);
+
+DEFINE_EVENT(iommu_tlbi, tlbsync_timeout,
+
+	TP_PROTO(struct device *dev, u64 time),
+
+	TP_ARGS(dev, time)
+);
+
+TRACE_EVENT(smmu_init,
+
+	TP_PROTO(u64 time),
+
+	TP_ARGS(time),
+
+	TP_STRUCT__entry(
+		__field(u64, time)
+	),
+
+	TP_fast_assign(
+		__entry->time = time;
+	),
+
+	TP_printk("ARM SMMU init latency: %lld us", __entry->time)
+);
+
 #endif /* _TRACE_IOMMU_H */
 
 /* This part must be outside protection */

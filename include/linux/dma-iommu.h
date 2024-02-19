@@ -20,6 +20,10 @@ int iommu_get_dma_cookie(struct iommu_domain *domain);
 int iommu_get_msi_cookie(struct iommu_domain *domain, dma_addr_t base);
 void iommu_put_dma_cookie(struct iommu_domain *domain);
 
+/* Setup call for arch DMA mapping code */
+int iommu_dma_init_domain(struct iommu_domain *domain, dma_addr_t base,
+                u64 size, struct device *dev);
+
 int dma_info_to_prot(enum dma_data_direction dir, bool coherent,
 		     unsigned long attrs);
 size_t iommu_dma_prepare_map_sg(struct device *dev, struct iova_domain *iovad,
@@ -27,9 +31,7 @@ size_t iommu_dma_prepare_map_sg(struct device *dev, struct iova_domain *iovad,
 int iommu_dma_finalise_sg(struct device *dev, struct scatterlist *sg,
 		int nents, dma_addr_t dma_addr);
 void iommu_dma_invalidate_sg(struct scatterlist *sg, int nents);
-int iommu_dma_mmap(struct device *dev, struct vm_area_struct *vma,
-		   void *cpu_addr, dma_addr_t dma_addr, size_t size,
-		   unsigned long attrs);
+int iommu_dma_mmap(struct page **pages, size_t size, struct vm_area_struct *vma);
 int iommu_dma_get_sgtable(struct device *dev, struct sg_table *sgt,
 			  void *cpu_addr, dma_addr_t dma_addr, size_t size,
 			  unsigned long attrs);
@@ -52,6 +54,9 @@ void iommu_dma_compose_msi_msg(struct msi_desc *desc,
 			       struct msi_msg *msg);
 
 void iommu_dma_get_resv_regions(struct device *dev, struct list_head *list);
+
+/* The DMA API isn't _quite_ the whole story, though... */
+void iommu_dma_map_msi_msg(int irq, struct msi_msg *msg);
 
 int iommu_dma_reserve_iova(struct device *dev, dma_addr_t base,
 			   u64 size);

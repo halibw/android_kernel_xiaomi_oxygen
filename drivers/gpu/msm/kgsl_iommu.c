@@ -1073,16 +1073,6 @@ static int set_smmu_aperture(struct kgsl_device *device, int cb_num)
 	return ret;
 }
 
-static bool check_split_tables(struct kgsl_iommu_pt *iommu_pt)
-{
-	int val, ret;
-
-	ret = iommu_domain_get_attr(iommu_pt->domain,
-		DOMAIN_ATTR_SPLIT_TABLES, &val);
-
-	return (!ret && val == 1);
-}
-
 static int _init_global_pt(struct kgsl_mmu *mmu, struct kgsl_pagetable *pt)
 {
 	struct kgsl_device *device = KGSL_MMU_DEVICE(mmu);
@@ -1109,10 +1099,6 @@ static int _init_global_pt(struct kgsl_mmu *mmu, struct kgsl_pagetable *pt)
 	}
 
 	_enable_gpuhtw_llc(mmu, iommu_pt->domain);
-
-	if (test_bit(KGSL_MMU_64BIT, &mmu->features))
-		iommu_domain_set_attr(iommu_pt->domain,
-			DOMAIN_ATTR_SPLIT_TABLES, &val);
 
 	ret = _attach_pt(iommu_pt, ctx);
 	if (ret)
@@ -1154,9 +1140,6 @@ static int _init_global_pt(struct kgsl_mmu *mmu, struct kgsl_pagetable *pt)
 		goto done;
 	}
 
-	if (check_split_tables(iommu_pt))
-		set_bit(KGSL_MMU_SPLIT_TABLES_GC, &mmu->features);
-
 done:
 	if (ret)
 		_free_pt(ctx, pt);
@@ -1179,8 +1162,6 @@ static int _init_global_lpac_pt(struct kgsl_mmu *mmu, struct kgsl_pagetable *pt)
 		return PTR_ERR(iommu_pt);
 
 	_enable_gpuhtw_llc(mmu, iommu_pt->domain);
-
-	iommu_domain_set_attr(iommu_pt->domain, DOMAIN_ATTR_SPLIT_TABLES, &val);
 
 	ret = _attach_pt(iommu_pt, ctx);
 	if (ret)
@@ -1209,9 +1190,6 @@ static int _init_global_lpac_pt(struct kgsl_mmu *mmu, struct kgsl_pagetable *pt)
 	}
 
 	ctx->cb_num = (int) cb_num;
-
-	if (check_split_tables(iommu_pt))
-		set_bit(KGSL_MMU_SPLIT_TABLES_LPAC, &mmu->features);
 
 done:
 	if (ret)

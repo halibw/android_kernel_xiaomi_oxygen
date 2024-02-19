@@ -6,55 +6,88 @@
 #include <linux/dma-contiguous.h>
 #include <linux/dma-mapping.h>
 #include <linux/dma-mapping-fast.h>
-#include <linux/dma-noncoherent.h>
+#include <linux/io-pgtable.h>
 #include <linux/io-pgtable-fast.h>
 #include <linux/vmalloc.h>
 #include <asm/cacheflush.h>
+#include <asm/dma-iommu.h>
 #include <linux/slab.h>
+#include <linux/genalloc.h>
 #include <linux/vmalloc.h>
 #include <linux/pci.h>
 #include <linux/dma-iommu.h>
 #include <linux/iova.h>
 #include <trace/events/iommu.h>
-#include <linux/io-pgtable.h>
 
 /* some redundant definitions... :( TODO: move to io-pgtable-fast.h */
 #define FAST_PAGE_SHIFT		12
 #define FAST_PAGE_SIZE (1UL << FAST_PAGE_SHIFT)
 #define FAST_PAGE_MASK (~(PAGE_SIZE - 1))
 
+#define DEFAULT_DMA_COHERENT_POOL_SIZE	SZ_256K
+static struct gen_pool *atomic_pool __ro_after_init;
+
+static size_t atomic_pool_size __initdata = DEFAULT_DMA_COHERENT_POOL_SIZE;
+
+static int __init early_coherent_pool(char *p)
+{
+	atomic_pool_size = memparse(p, &p);
+	return 0;
+}
+early_param("coherent_pool", early_coherent_pool);
+
 static pgprot_t __get_dma_pgprot(unsigned long attrs, pgprot_t prot,
 				 bool coherent)
 {
-	if (!coherent || (attrs & DMA_ATTR_WRITE_COMBINE))
+	if (attrs & DMA_ATTR_STRONGLY_ORDERED)
+		return pgprot_noncached(prot);
+	else if (!coherent || (attrs & DMA_ATTR_WRITE_COMBINE))
 		return pgprot_writecombine(prot);
 	return prot;
 }
 
-static struct gen_pool *fast_atomic_pool __ro_after_init;
-
-static int __init fast_smmu_dma_init(void)
+static void *__alloc_from_pool(size_t size, struct page **ret_page, gfp_t flags)
 {
-	struct gen_pool *pool = __dma_atomic_pool_init();
+	unsigned long val;
+	void *ptr = NULL;
 
-	if (!IS_ERR(pool)) {
-		fast_atomic_pool = pool;
-		return 0;
+	if (!atomic_pool) {
+		WARN(1, "coherent pool not initialised!\n");
+		return NULL;
 	}
 
-	return PTR_ERR(pool);
-}
-arch_initcall(fast_smmu_dma_init);
+	val = gen_pool_alloc(atomic_pool, size);
+	if (val) {
+		phys_addr_t phys = gen_pool_virt_to_phys(atomic_pool, val);
 
-static void *fast_dma_alloc_from_pool(size_t size, struct page **ret_page,
-				      gfp_t flags)
-{
-	return __dma_alloc_from_pool(fast_atomic_pool, size, ret_page, flags);
+		*ret_page = phys_to_page(phys);
+		ptr = (void *)val;
+		memset(ptr, 0, size);
+	}
+
+	return ptr;
 }
 
-static bool fast_dma_free_from_pool(void *start, size_t size)
+static phys_addr_t __atomic_get_phys(void *addr)
 {
-	return __dma_free_from_pool(fast_atomic_pool, start, size);
+	return gen_pool_virt_to_phys(atomic_pool, (unsigned long)addr);
+}
+
+static bool __in_atomic_pool(void *start, size_t size)
+{
+	if (!atomic_pool)
+		return false;
+	return addr_in_gen_pool(atomic_pool, (unsigned long)start, size);
+}
+
+static int __free_from_pool(void *start, size_t size)
+{
+	if (!__in_atomic_pool(start, size))
+		return 0;
+
+	gen_pool_free(atomic_pool, (unsigned long)start, size);
+
+	return 1;
 }
 
 static bool is_dma_coherent(struct device *dev, unsigned long attrs)
@@ -65,7 +98,7 @@ static bool is_dma_coherent(struct device *dev, unsigned long attrs)
 		is_coherent = true;
 	else if (attrs & DMA_ATTR_FORCE_NON_COHERENT)
 		is_coherent = false;
-	else if (dev_is_dma_coherent(dev))
+	else if (is_device_dma_coherent(dev))
 		is_coherent = true;
 	else
 		is_coherent = false;
@@ -109,6 +142,8 @@ static dma_addr_t __fast_smmu_alloc_iova(struct dma_fast_smmu_mapping *mapping,
 			if (mapping->have_stale_tlbs) {
 				bool skip_sync = (attrs &
 						  DMA_ATTR_SKIP_CPU_SYNC);
+				struct iommu_domain_geometry *geometry =
+					&(mapping->domain->geometry);
 
 				iommu_tlbiall(mapping->domain);
 				bitmap_copy(mapping->clean_bitmap,
@@ -116,10 +151,11 @@ static dma_addr_t __fast_smmu_alloc_iova(struct dma_fast_smmu_mapping *mapping,
 					    mapping->num_4k_pages);
 				mapping->have_stale_tlbs = false;
 				av8l_fast_clear_stale_ptes(mapping->pgtbl_ops,
-							   mapping->base,
-							   mapping->base +
-							   mapping->size - 1,
-							   skip_sync);
+						geometry->aperture_start,
+						mapping->base,
+						mapping->base +
+						mapping->size - 1,
+						skip_sync);
 				bit = bitmap_find_next_zero_area(
 							mapping->clean_bitmap,
 							mapping->num_4k_pages,
@@ -142,6 +178,70 @@ static dma_addr_t __fast_smmu_alloc_iova(struct dma_fast_smmu_mapping *mapping,
 
 	return (bit << FAST_PAGE_SHIFT) + mapping->base;
 }
+
+#ifdef CONFIG_ARM64
+static int __init atomic_pool_init(void)
+{
+	pgprot_t prot = __pgprot(PROT_NORMAL_NC);
+	unsigned long nr_pages = atomic_pool_size >> PAGE_SHIFT;
+	struct page *page;
+	void *addr;
+	unsigned int pool_size_order = get_order(atomic_pool_size);
+
+	if (dev_get_cma_area(NULL))
+		page = dma_alloc_from_contiguous(NULL, nr_pages,
+						 pool_size_order, false);
+	else
+		page = alloc_pages(GFP_DMA32, pool_size_order);
+
+	if (page) {
+		int ret;
+		void *page_addr = page_address(page);
+
+		memset(page_addr, 0, atomic_pool_size);
+		__dma_flush_area(page_addr, atomic_pool_size);
+
+		atomic_pool = gen_pool_create(PAGE_SHIFT, -1);
+		if (!atomic_pool)
+			goto free_page;
+
+		addr = dma_common_contiguous_remap(page, atomic_pool_size,
+					VM_USERMAP, prot, atomic_pool_init);
+
+		if (!addr)
+			goto destroy_genpool;
+
+		ret = gen_pool_add_virt(atomic_pool, (unsigned long)addr,
+					page_to_phys(page),
+					atomic_pool_size, -1);
+		if (ret)
+			goto remove_mapping;
+
+		gen_pool_set_algo(atomic_pool,
+				  gen_pool_first_fit_order_align,
+				  NULL);
+
+		pr_info("DMA: preallocated %zu KiB pool for atomic allocations\n",
+			atomic_pool_size / 1024);
+		return 0;
+	}
+	goto out;
+
+remove_mapping:
+	dma_common_free_remap(addr, atomic_pool_size, VM_USERMAP, false);
+destroy_genpool:
+	gen_pool_destroy(atomic_pool);
+	atomic_pool = NULL;
+free_page:
+	if (!dma_release_from_contiguous(NULL, page, nr_pages))
+		__free_pages(page, pool_size_order);
+out:
+	pr_err("DMA: failed to allocate %zu KiB pool for atomic coherent allocation\n",
+		atomic_pool_size / 1024);
+	return -ENOMEM;
+}
+arch_initcall(atomic_pool_init);
+#endif
 
 static void __fast_smmu_free_iova(struct dma_fast_smmu_mapping *mapping,
 				  dma_addr_t iova, size_t size)
@@ -211,8 +311,7 @@ static dma_addr_t fast_smmu_map_page(struct device *dev, struct page *page,
 
 	spin_unlock_irqrestore(&mapping->lock, flags);
 
-	trace_map(to_msm_iommu_domain(mapping->domain), iova, phys_to_map, len,
-		  prot);
+	trace_map(mapping->domain, iova, phys_to_map, len, prot);
 	return iova + offset_from_phys_to_map;
 
 fail_free_iova:
@@ -248,8 +347,7 @@ static void fast_smmu_unmap_page(struct device *dev, dma_addr_t iova,
 	__fast_smmu_free_iova(mapping, iova, len);
 	spin_unlock_irqrestore(&mapping->lock, flags);
 
-	trace_unmap(to_msm_iommu_domain(mapping->domain), iova - offset, len,
-		    len);
+	trace_unmap(mapping->domain, iova - offset, len, len);
 }
 
 static void fast_smmu_sync_single_for_cpu(struct device *dev,
@@ -348,8 +446,6 @@ static int fast_smmu_map_sg(struct device *dev, struct scatterlist *sg,
 	if ((attrs & DMA_ATTR_SKIP_CPU_SYNC) == 0)
 		fast_smmu_sync_sg_for_device(dev, sg, nents, dir);
 
-	trace_map_sg(to_msm_iommu_domain(mapping->domain), iova, iova_len,
-		     prot);
 	return ret;
 fail:
 	iommu_dma_invalidate_sg(sg, nents);
@@ -390,7 +486,6 @@ static void fast_smmu_unmap_sg(struct device *dev,
 	spin_lock_irqsave(&mapping->lock, flags);
 	__fast_smmu_free_iova(mapping, start, len);
 	spin_unlock_irqrestore(&mapping->lock, flags);
-	trace_unmap(to_msm_iommu_domain(mapping->domain), start, len, len);
 }
 
 static void __fast_smmu_free_pages(struct page **pages, int count)
@@ -418,7 +513,7 @@ static void *fast_smmu_alloc_atomic(struct dma_fast_smmu_mapping *mapping,
 		page = alloc_pages(gfp, get_order(size));
 		addr = page ? page_address(page) : NULL;
 	} else
-		addr = fast_dma_alloc_from_pool(size, &page, gfp);
+		addr = __alloc_from_pool(size, &page, gfp);
 	if (!addr)
 		return NULL;
 
@@ -442,10 +537,8 @@ out_free_iova:
 	__fast_smmu_free_iova(mapping, dma_addr, size);
 	spin_unlock_irqrestore(&mapping->lock, flags);
 out_free_page:
-	if (coherent)
-		__free_pages(page, get_order(size));
-	else
-		fast_dma_free_from_pool(addr, size);
+	coherent ? __free_pages(page, get_order(size)) :
+		   __free_from_pool(addr, size);
 	return NULL;
 }
 
@@ -504,20 +597,14 @@ static void *__fast_smmu_alloc_contiguous(struct device *dev, size_t size,
 				 size, prot))
 		goto release_iova;
 
-	if (!is_coherent || PageHighMem(page)) {
-		coherent_addr = dma_common_contiguous_remap(page, size,
-							    remap_prot,
-						__fast_smmu_alloc_contiguous);
-		if (!coherent_addr)
-			goto release_mapping;
+	coherent_addr = dma_common_contiguous_remap(page, size, VM_USERMAP,
+				remap_prot, __fast_smmu_alloc_contiguous);
+	if (!coherent_addr)
+		goto release_mapping;
 
-		if (!is_coherent)
-			__dma_flush_area(page_to_virt(page), size);
-	} else {
-		coherent_addr = page_address(page);
-	}
+	if (!is_coherent)
+		__dma_flush_area(page_to_virt(page), size);
 
-	memset(coherent_addr, 0, size);
 	*handle = iova;
 	return coherent_addr;
 
@@ -556,13 +643,10 @@ static void *fast_smmu_alloc(struct device *dev, size_t size,
 		return NULL;
 	}
 
-	if (!(attrs & DMA_ATTR_SKIP_ZEROING))
-		gfp |= __GFP_ZERO;
-
 	*handle = DMA_ERROR_CODE;
 	size = ALIGN(size, SZ_4K);
 
-	if (!gfpflags_allow_blocking(gfp))
+	if (atomic_pool && !gfpflags_allow_blocking(gfp))
 		return fast_smmu_alloc_atomic(mapping, size, gfp, attrs, handle,
 					      is_coherent);
 	else if (attrs & DMA_ATTR_FORCE_CONTIGUOUS)
@@ -616,7 +700,7 @@ static void *fast_smmu_alloc(struct device *dev, size_t size,
 	sg_miter_stop(&miter);
 	spin_unlock_irqrestore(&mapping->lock, flags);
 
-	addr = dma_common_pages_remap(pages, size, remap_prot,
+	addr = dma_common_pages_remap(pages, size, VM_USERMAP, remap_prot,
 				      __builtin_return_address(0));
 	if (!addr) {
 		dev_err(dev, "no common pages\n");
@@ -646,8 +730,7 @@ static void fast_smmu_free(struct device *dev, size_t size,
 			   unsigned long attrs)
 {
 	struct dma_fast_smmu_mapping *mapping = dev_get_mapping(dev);
-	struct page **pages = NULL;
-	struct page *page = NULL;
+	struct vm_struct *area;
 	unsigned long flags;
 
 	size = ALIGN(size, FAST_PAGE_SIZE);
@@ -657,37 +740,97 @@ static void fast_smmu_free(struct device *dev, size_t size,
 	__fast_smmu_free_iova(mapping, dma_handle, size);
 	spin_unlock_irqrestore(&mapping->lock, flags);
 
-	if (fast_dma_free_from_pool(cpu_addr, size))
-		return;
+	area = find_vm_area(cpu_addr);
+	if (area && area->pages) {
+		struct page **pages = area->pages;
 
-	if (is_vmalloc_addr(cpu_addr)) {
-		pages = dma_common_find_pages(cpu_addr);
-		if (!pages)
-			page = vmalloc_to_page(cpu_addr);
-		dma_common_free_remap(cpu_addr, size);
-	} else {
-		page = virt_to_page(cpu_addr);
+		dma_common_free_remap(cpu_addr, size, VM_USERMAP, false);
+		__fast_smmu_free_pages(pages, size >> FAST_PAGE_SHIFT);
+	} else if (attrs & DMA_ATTR_FORCE_CONTIGUOUS) {
+		struct page *page = vmalloc_to_page(cpu_addr);
+
+		dma_common_free_remap(cpu_addr, size, VM_USERMAP, false);
+		dma_release_from_contiguous(dev, page, size >> PAGE_SHIFT);
+	} else if (!is_vmalloc_addr(cpu_addr)) {
+		__free_pages(virt_to_page(cpu_addr), get_order(size));
+	} else if (__in_atomic_pool(cpu_addr, size)) {
+		// Keep remap
+		__free_from_pool(cpu_addr, size);
+	}
+}
+
+/* __swiotlb_mmap_pfn is not currently exported. */
+static int fast_smmu_mmap_pfn(struct vm_area_struct *vma, unsigned long pfn,
+			     size_t size)
+{
+	int ret = -ENXIO;
+	unsigned long nr_vma_pages = vma_pages(vma);
+	unsigned long nr_pages = PAGE_ALIGN(size) >> PAGE_SHIFT;
+	unsigned long off = vma->vm_pgoff;
+
+	if (off < nr_pages && nr_vma_pages <= (nr_pages - off)) {
+		ret = remap_pfn_range(vma, vma->vm_start, pfn + off,
+				      vma->vm_end - vma->vm_start,
+				      vma->vm_page_prot);
 	}
 
-	if (pages)
-		__fast_smmu_free_pages(pages, size >> FAST_PAGE_SHIFT);
-
-	if (page)
-		dma_free_contiguous(dev, page, size);
+	return ret;
 }
 
 static int fast_smmu_mmap_attrs(struct device *dev, struct vm_area_struct *vma,
 				void *cpu_addr, dma_addr_t dma_addr,
 				size_t size, unsigned long attrs)
 {
-	return iommu_dma_mmap(dev, vma, cpu_addr, dma_addr, size, attrs);
+	struct vm_struct *area;
+	bool coherent = is_dma_coherent(dev, attrs);
+	unsigned long pfn = 0;
+
+	vma->vm_page_prot = __get_dma_pgprot(attrs, vma->vm_page_prot,
+					     coherent);
+	area = find_vm_area(cpu_addr);
+	if (area && area->pages)
+		return iommu_dma_mmap(area->pages, size, vma);
+	else if (attrs & DMA_ATTR_FORCE_CONTIGUOUS)
+		pfn = vmalloc_to_pfn(cpu_addr);
+	else if (!is_vmalloc_addr(cpu_addr))
+		pfn = page_to_pfn(virt_to_page(cpu_addr));
+	else if (__in_atomic_pool(cpu_addr, size))
+		pfn = __atomic_get_phys(cpu_addr) >> PAGE_SHIFT;
+
+
+	if (pfn)
+		return fast_smmu_mmap_pfn(vma, pfn, size);
+
+	return -EINVAL;
 }
 
 static int fast_smmu_get_sgtable(struct device *dev, struct sg_table *sgt,
 				void *cpu_addr, dma_addr_t dma_addr,
 				size_t size, unsigned long attrs)
 {
-	return iommu_dma_get_sgtable(dev, sgt, cpu_addr, dma_addr, size, attrs);
+	unsigned int n_pages = PAGE_ALIGN(size) >> PAGE_SHIFT;
+	struct vm_struct *area;
+	struct page *page = NULL;
+	int ret = -ENXIO;
+
+	area = find_vm_area(cpu_addr);
+	if (area && area->pages)
+		return sg_alloc_table_from_pages(sgt, area->pages, n_pages, 0,
+						 size, GFP_KERNEL);
+	else if (attrs & DMA_ATTR_FORCE_CONTIGUOUS)
+		page = vmalloc_to_page(cpu_addr);
+	else if (!is_vmalloc_addr(cpu_addr))
+		page = virt_to_page(cpu_addr);
+	else if (__in_atomic_pool(cpu_addr, size))
+		page = phys_to_page(__atomic_get_phys(cpu_addr));
+
+	if (page) {
+		ret = sg_alloc_table(sgt, 1, GFP_KERNEL);
+		if (!ret)
+			sg_set_page(sgt->sgl, page, PAGE_ALIGN(size), 0);
+	}
+
+	return ret;
 }
 
 static dma_addr_t fast_smmu_dma_map_resource(
@@ -738,22 +881,28 @@ static void fast_smmu_dma_unmap_resource(
 	spin_unlock_irqrestore(&mapping->lock, flags);
 }
 
-static void __fast_smmu_mapped_over_stale(struct dma_fast_smmu_mapping *fast,
-					  void *priv)
+static int fast_smmu_mapping_error(struct device *dev,
+				   dma_addr_t dma_addr)
 {
-	av8l_fast_iopte *pmds, *ptep = priv;
+	return dma_addr == DMA_ERROR_CODE;
+}
+
+static void __fast_smmu_mapped_over_stale(struct dma_fast_smmu_mapping *fast,
+					  void *data)
+{
+	av8l_fast_iopte *pmds, *ptep = data;
 	dma_addr_t iova;
 	unsigned long bitmap_idx;
-	struct av8l_fast_io_pgtable *data;
+	struct io_pgtable *tbl;
 
-	data  = iof_pgtable_ops_to_data(fast->pgtbl_ops);
-	pmds = data->pmds;
+	tbl  = container_of(fast->pgtbl_ops, struct io_pgtable, ops);
+	pmds = tbl->cfg.av8l_fast_cfg.pmds;
 
 	bitmap_idx = (unsigned long)(ptep - pmds);
 	iova = bitmap_idx << FAST_PAGE_SHIFT;
 	dev_err(fast->dev, "Mapped over stale tlb at %pa\n", &iova);
 	dev_err(fast->dev, "bitmap (failure at idx %lu):\n", bitmap_idx);
-	dev_err(fast->dev, "ptep: %pK pmds: %pK diff: %lu\n", ptep,
+	dev_err(fast->dev, "ptep: %p pmds: %p diff: %lu\n", ptep,
 		pmds, bitmap_idx);
 	print_hex_dump(KERN_ERR, "bmap: ", DUMP_PREFIX_ADDRESS,
 		       32, 8, fast->bitmap, fast->bitmap_size, false);
@@ -790,6 +939,7 @@ static const struct dma_map_ops fast_smmu_dma_ops = {
 	.sync_sg_for_device = fast_smmu_sync_sg_for_device,
 	.map_resource = fast_smmu_dma_map_resource,
 	.unmap_resource = fast_smmu_dma_unmap_resource,
+	.mapping_error = fast_smmu_mapping_error,
 };
 
 /**
@@ -799,7 +949,7 @@ static const struct dma_map_ops fast_smmu_dma_ops = {
  *
  * Creates a mapping structure which holds information about used/unused IO
  * address ranges, which is required to perform mapping with IOMMU aware
- * functions. The only VA range supported is [0, 4GB).
+ * functions. The only VA range supported is [0, 4GB].
  *
  * The client device need to be attached to the mapping with
  * fast_smmu_attach_device function.
@@ -894,7 +1044,6 @@ static void fast_smmu_reserve_pci_windows(struct device *dev,
 		start = (start - mapping->base) >> FAST_PAGE_SHIFT;
 		end = (end - mapping->base) >> FAST_PAGE_SHIFT;
 		bitmap_set(mapping->bitmap, start, end - start);
-		bitmap_set(mapping->clean_bitmap, start, end - start);
 	}
 	spin_unlock_irqrestore(&mapping->lock, flags);
 }
@@ -920,28 +1069,24 @@ void fast_smmu_put_dma_cookie(struct iommu_domain *domain)
 	kfree(fast);
 	domain->iova_cookie = NULL;
 }
-EXPORT_SYMBOL(fast_smmu_put_dma_cookie);
-
-const struct dma_map_ops *fast_smmu_get_dma_ops(void)
-{
-	return &fast_smmu_dma_ops;
-}
+EXPORT_SYMBOL_GPL(fast_smmu_put_dma_cookie);
 
 /**
  * fast_smmu_init_mapping
  * @dev: valid struct device pointer
- * @domain: valid IOMMU domain pointer
- * @pgtable_ops: The page table ops associated with this domain
+ * @mapping: io address space mapping structure (returned from
+ *	arm_iommu_create_mapping)
  *
  * Called the first time a device is attached to this mapping.
  * Not for dma client use.
  */
-int fast_smmu_init_mapping(struct device *dev, struct iommu_domain *domain,
-			   struct io_pgtable_ops *pgtable_ops)
+int fast_smmu_init_mapping(struct device *dev,
+			    struct dma_iommu_mapping *mapping)
 {
-	u64 dma_base = domain->geometry.aperture_start;
-	u64 dma_end = domain->geometry.aperture_end;
-	u64 size = dma_end - dma_base + 1;
+	int err = 0;
+	struct iommu_domain *domain = mapping->domain;
+	struct iommu_pgtbl_info info;
+	u64 size = (u64)mapping->bits << PAGE_SHIFT;
 	struct dma_fast_smmu_mapping *fast;
 
 	if (domain->iova_cookie) {
@@ -949,15 +1094,12 @@ int fast_smmu_init_mapping(struct device *dev, struct iommu_domain *domain,
 		goto finish;
 	}
 
-	if (!pgtable_ops)
-		return -EINVAL;
-
-	if (dma_base + size > (SZ_1G * 4ULL)) {
+	if (mapping->base + size > (SZ_1G * 4ULL)) {
 		dev_err(dev, "Iova end address too large\n");
 		return -EINVAL;
 	}
 
-	fast = __fast_smmu_create_mapping_sized(dma_base, size);
+	fast = __fast_smmu_create_mapping_sized(mapping->base, size);
 	if (IS_ERR(fast))
 		return -ENOMEM;
 
@@ -965,13 +1107,26 @@ int fast_smmu_init_mapping(struct device *dev, struct iommu_domain *domain,
 	fast->dev = dev;
 	domain->iova_cookie = fast;
 
-	fast->pgtbl_ops = pgtable_ops;
+	domain->geometry.aperture_start = mapping->base;
+	domain->geometry.aperture_end = mapping->base + size - 1;
+
+	if (iommu_domain_get_attr(domain, DOMAIN_ATTR_PGTBL_INFO,
+				  &info)) {
+		dev_err(dev, "Couldn't get page table info\n");
+		err = -EINVAL;
+		goto release_mapping;
+	}
+	fast->pgtbl_ops = (struct io_pgtable_ops *)info.ops;
 
 	fast->notifier.notifier_call = fast_smmu_notify;
 	av8l_register_notify(&fast->notifier);
 
 finish:
 	fast_smmu_reserve_pci_windows(dev, fast);
+	mapping->ops = &fast_smmu_dma_ops;
 	return 0;
+
+release_mapping:
+	fast_smmu_put_dma_cookie(domain);
+	return err;
 }
-EXPORT_SYMBOL(fast_smmu_init_mapping);

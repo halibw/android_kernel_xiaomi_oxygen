@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2015-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2015-2020, The Linux Foundation. All rights reserved.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License version 2 and
@@ -17,9 +17,7 @@
 
 #include <linux/debugfs.h>
 #include <linux/device.h>
-#include <linux/dma-iommu.h>
 #include <linux/iommu.h>
-#include <linux/ktime.h>
 #include <linux/of_iommu.h>
 #include <linux/of_address.h>
 #include <linux/of.h>
@@ -31,7 +29,7 @@
 #include <soc/qcom/secure_buffer.h>
 #include <linux/dma-mapping.h>
 #include <asm/cacheflush.h>
-#include <linux/dma-mapping-fast.h>
+#include <asm/dma-iommu.h>
 
 #ifdef CONFIG_ARM64_PTDUMP_CORE
 #include <asm/ptdump.h>
@@ -41,9 +39,7 @@
 
 static const char *iommu_debug_attr_to_string(enum iommu_attr attr)
 {
-	unsigned long iommu_attr = (unsigned long)attr;
-
-	switch (iommu_attr) {
+	switch (attr) {
 	case DOMAIN_ATTR_GEOMETRY:
 		return "DOMAIN_ATTR_GEOMETRY";
 	case DOMAIN_ATTR_PAGING:
@@ -82,8 +78,6 @@ static const char *iommu_debug_attr_to_string(enum iommu_attr attr)
 		return "DOMAIN_ATTR_FAST";
 	case DOMAIN_ATTR_EARLY_MAP:
 		return "DOMAIN_ATTR_EARLY_MAP";
-	case DOMAIN_ATTR_SPLIT_TABLES:
-		return "DOMAIN_ATTR_SPLIT_TABLES";
 	case DOMAIN_ATTR_FAULT_MODEL_NO_CFRE:
 		return "DOMAIN_ATTR_FAULT_MODEL_NO_CFRE";
 	case DOMAIN_ATTR_FAULT_MODEL_NO_STALL:
@@ -116,7 +110,6 @@ static LIST_HEAD(iommu_debug_devices);
 static struct dentry *debugfs_tests_dir;
 static u32 iters_per_op = 1;
 static void *test_virt_addr;
-static DEFINE_MUTEX(test_virt_addr_lock);
 
 struct iommu_debug_device {
 	struct device *dev;
@@ -126,19 +119,14 @@ struct iommu_debug_device {
 	u64 phys;
 	size_t len;
 	struct list_head list;
+	struct mutex clk_lock;
+	unsigned int clk_count;
 	/* Protects domain */
 	struct mutex state_lock;
 #ifdef CONFIG_ARM64_PTDUMP_CORE
 	struct ptdump_info pt_info;
 #endif
 };
-
-static int __apply_to_new_mapping(struct seq_file *s,
-				    int (*fn)(struct device *dev,
-					      struct seq_file *s,
-					      struct iommu_domain *domain,
-					      void *priv),
-				    void *priv);
 
 static int iommu_debug_build_phoney_sg_table(struct device *dev,
 					     struct sg_table *table,
@@ -187,21 +175,25 @@ static void iommu_debug_destroy_phoney_sg_table(struct device *dev,
 struct iommu_debug_attr {
 	unsigned long dma_type;
 	int vmid;
+	struct iommu_domain_geometry geometry;
 };
 
 static struct iommu_debug_attr std_attr = {
 	.dma_type = 0,
 	.vmid = 0,
+	.geometry = {0, 0, 0},
 };
 
 static struct iommu_debug_attr fastmap_attr = {
 	.dma_type = DOMAIN_ATTR_FAST,
 	.vmid = 0,
+	.geometry = {0, (dma_addr_t)(SZ_1G * 4ULL - 1), 0},
 };
 
 static struct iommu_debug_attr secure_attr = {
 	.dma_type = 0,
 	.vmid = VMID_CP_PIXEL,
+	.geometry = {0, 0, 0},
 };
 
 static int iommu_debug_set_attrs(struct iommu_debug_device *ddev,
@@ -219,6 +211,10 @@ static int iommu_debug_set_attrs(struct iommu_debug_device *ddev,
 	if (attrs->vmid != 0)
 		iommu_domain_set_attr(domain,
 			DOMAIN_ATTR_SECURE_VMID, &attrs->vmid);
+
+	if (attrs->geometry.aperture_end || attrs->geometry.aperture_start)
+		iommu_domain_set_attr(domain,
+			DOMAIN_ATTR_GEOMETRY, &attrs->geometry);
 
 	return 0;
 }
@@ -246,11 +242,8 @@ static int iommu_debug_dma_reconfigure(struct iommu_debug_device *ddev,
 
 	const struct iommu_ops *iommu;
 	struct iommu_domain *domain;
-	struct msm_iommu_domain *msm_domain;
 	struct device *dev = ddev->dev;
-	int is_fast;
 	bool coherent;
-	struct iommu_pgtbl_info info;
 
 	if (ddev->domain) {
 		dev_err_ratelimited(dev, "Already attached.\n");
@@ -286,8 +279,7 @@ static int iommu_debug_dma_reconfigure(struct iommu_debug_device *ddev,
 		return -EINVAL;
 	}
 
-	msm_domain = to_msm_iommu_domain(domain);
-	msm_domain->is_debug_domain = true;
+	domain->is_debug_domain = true;
 
 	if (iommu_debug_set_attrs(ddev, domain, attrs)) {
 		dev_err_ratelimited(dev, "Setting attrs failed\n");
@@ -297,21 +289,6 @@ static int iommu_debug_dma_reconfigure(struct iommu_debug_device *ddev,
 	if (iommu_attach_group(domain, dev->iommu_group)) {
 		dev_err_ratelimited(dev, "attach group failed\n");
 		goto out_free_domain;
-	}
-
-	iommu_domain_get_attr(domain, DOMAIN_ATTR_FAST, &is_fast);
-
-	if (is_fast) {
-		iommu_domain_get_attr(domain, DOMAIN_ATTR_PGTBL_INFO, &info);
-		if (fast_smmu_init_mapping(dev, domain, info.ops)) {
-			dev_err_ratelimited(dev, "fastmap init failed\n");
-			goto out_detach_group;
-		}
-	} else {
-		if (iommu_get_dma_cookie(domain)) {
-			dev_err_ratelimited(dev, "iommu get dma cookie failed\n");
-			goto out_detach_group;
-		}
 	}
 
 	/*
@@ -384,9 +361,7 @@ static const char * const _size_to_string(unsigned long size)
 	case SZ_1M * 32:
 		return "32M";
 	}
-
-	pr_err("unknown size, please add to %s\n", __func__);
-	return "unknown size";
+	return "unknown size, please add to _size_to_string function";
 }
 
 static int nr_iters_set(void *data, u64 val)
@@ -405,8 +380,8 @@ static int nr_iters_get(void *data, u64 *val)
 	return 0;
 }
 
-DEFINE_DEBUGFS_ATTRIBUTE(iommu_debug_nr_iters_ops, nr_iters_get, nr_iters_set,
-			 "%llu\n");
+DEFINE_SIMPLE_ATTRIBUTE(iommu_debug_nr_iters_ops,
+			nr_iters_get, nr_iters_set, "%llu\n");
 
 static void iommu_debug_device_profiling(struct seq_file *s,
 					struct iommu_debug_device *ddev,
@@ -417,7 +392,7 @@ static void iommu_debug_device_profiling(struct seq_file *s,
 	struct iommu_domain *domain;
 	struct device *dev = ddev->dev;
 	unsigned long iova = 0x10000;
-	phys_addr_t paddr = 0x80000000;
+	phys_addr_t paddr = 0xa000;
 
 	if (iommu_debug_dma_reconfigure(ddev, attrs, 0, SZ_1G * 4ULL))
 		return;
@@ -433,44 +408,31 @@ static void iommu_debug_device_profiling(struct seq_file *s,
 		u64 map_elapsed_ns = 0, unmap_elapsed_ns = 0;
 		u64 map_elapsed_us = 0, unmap_elapsed_us = 0;
 		u32 map_elapsed_rem = 0, unmap_elapsed_rem = 0;
-		ktime_t tbefore, tafter, diff;
+		struct timespec tbefore, tafter, diff;
 		int i;
-		unsigned long align_mask = ~0UL;
-
-		if (IS_ENABLED(CONFIG_IOMMU_LIMIT_IOVA_ALIGNMENT))
-			align_mask <<= min_t(unsigned long,
-					     CONFIG_IOMMU_IOVA_ALIGNMENT +
-					     PAGE_SHIFT, fls_long(size - 1));
-		else
-			align_mask <<= fls_long(size - 1);
-
-		align_mask = ~align_mask;
 
 		for (i = 0; i < iters_per_op; ++i) {
-			tbefore = ktime_get();
-			if (iommu_map(domain, __ALIGN_MASK(iova, align_mask),
-				      ALIGN(paddr, size), size,
+			getnstimeofday(&tbefore);
+			if (iommu_map(domain, iova, paddr, size,
 				      IOMMU_READ | IOMMU_WRITE)) {
 				seq_puts(s, "Failed to map\n");
 				continue;
 			}
-			tafter = ktime_get();
-			diff = ktime_sub(tafter, tbefore);
-			map_elapsed_ns += ktime_to_ns(diff);
+			getnstimeofday(&tafter);
+			diff = timespec_sub(tafter, tbefore);
+			map_elapsed_ns += timespec_to_ns(&diff);
 
-			tbefore = ktime_get();
-			unmapped = iommu_unmap(domain,
-					       __ALIGN_MASK(iova, align_mask),
-					       size);
+			getnstimeofday(&tbefore);
+			unmapped = iommu_unmap(domain, iova, size);
 			if (unmapped != size) {
 				seq_printf(s,
 					   "Only unmapped %zx instead of %zx\n",
 					   unmapped, size);
 				continue;
 			}
-			tafter = ktime_get();
-			diff = ktime_sub(tafter, tbefore);
-			unmap_elapsed_ns += ktime_to_ns(diff);
+			getnstimeofday(&tafter);
+			diff = timespec_sub(tafter, tbefore);
+			unmap_elapsed_ns += timespec_to_ns(&diff);
 		}
 
 		map_elapsed_ns = div_u64_rem(map_elapsed_ns, iters_per_op,
@@ -497,20 +459,10 @@ static void iommu_debug_device_profiling(struct seq_file *s,
 		u64 map_elapsed_ns = 0, unmap_elapsed_ns = 0;
 		u64 map_elapsed_us = 0, unmap_elapsed_us = 0;
 		u32 map_elapsed_rem = 0, unmap_elapsed_rem = 0;
-		ktime_t tbefore, tafter, diff;
+		struct timespec tbefore, tafter, diff;
 		struct sg_table table;
 		unsigned long chunk_size = SZ_4K;
 		int i;
-		unsigned long align_mask = ~0UL;
-
-		if (IS_ENABLED(CONFIG_IOMMU_LIMIT_IOVA_ALIGNMENT))
-			align_mask <<= min_t(unsigned long,
-					     CONFIG_IOMMU_IOVA_ALIGNMENT +
-					     PAGE_SHIFT, fls_long(size - 1));
-		else
-			align_mask <<= fls_long(size - 1);
-
-		align_mask = ~align_mask;
 
 		if (iommu_debug_build_phoney_sg_table(dev, &table, size,
 						      chunk_size)) {
@@ -520,31 +472,27 @@ static void iommu_debug_device_profiling(struct seq_file *s,
 		}
 
 		for (i = 0; i < iters_per_op; ++i) {
-			tbefore = ktime_get();
-			if (iommu_map_sg(domain, __ALIGN_MASK(iova, align_mask),
-					 table.sgl, table.nents,
-					 IOMMU_READ | IOMMU_WRITE)
-			    != size) {
+			getnstimeofday(&tbefore);
+			if (iommu_map_sg(domain, iova, table.sgl, table.nents,
+					 IOMMU_READ | IOMMU_WRITE) != size) {
 				seq_puts(s, "Failed to map_sg\n");
 				goto next;
 			}
-			tafter = ktime_get();
-			diff = ktime_sub(tafter, tbefore);
-			map_elapsed_ns += ktime_to_ns(diff);
+			getnstimeofday(&tafter);
+			diff = timespec_sub(tafter, tbefore);
+			map_elapsed_ns += timespec_to_ns(&diff);
 
-			tbefore = ktime_get();
-			unmapped = iommu_unmap(domain,
-					       __ALIGN_MASK(iova, align_mask),
-					       size);
+			getnstimeofday(&tbefore);
+			unmapped = iommu_unmap(domain, iova, size);
 			if (unmapped != size) {
 				seq_printf(s,
 					   "Only unmapped %zx instead of %zx\n",
 					   unmapped, size);
 				goto next;
 			}
-			tafter = ktime_get();
-			diff = ktime_sub(tafter, tbefore);
-			unmap_elapsed_ns += ktime_to_ns(diff);
+			getnstimeofday(&tafter);
+			diff = timespec_sub(tafter, tbefore);
+			unmap_elapsed_ns += timespec_to_ns(&diff);
 		}
 
 		map_elapsed_ns = div_u64_rem(map_elapsed_ns, iters_per_op,
@@ -679,33 +627,37 @@ static int iommu_debug_profiling_fast_dma_api_show(struct seq_file *s,
 	}
 	domain = ddev->domain;
 
+	if (iommu_enable_config_clocks(domain)) {
+		seq_puts(s, "Couldn't enable clocks\n");
+		goto out_detach;
+	}
 	for (experiment = 0; experiment < 2; ++experiment) {
 		size_t map_avg = 0, unmap_avg = 0;
 
 		for (i = 0; i < 10; ++i) {
-			ktime_t tbefore, tafter, diff;
+			struct timespec tbefore, tafter, diff;
 			u64 ns;
 
-			tbefore = ktime_get();
+			getnstimeofday(&tbefore);
 			dma_addr = dma_map_single_attrs(
 				dev, virt, SZ_4K, DMA_TO_DEVICE,
 				extra_attrs[experiment]);
-			tafter = ktime_get();
-			diff = ktime_sub(tafter, tbefore);
-			ns = ktime_to_ns(diff);
+			getnstimeofday(&tafter);
+			diff = timespec_sub(tafter, tbefore);
+			ns = timespec_to_ns(&diff);
 			if (dma_mapping_error(dev, dma_addr)) {
 				seq_puts(s, "dma_map_single failed\n");
-				goto out_detach;
+				goto out_disable_config_clocks;
 			}
 			map_elapsed_ns[i] = ns;
 
-			tbefore = ktime_get();
+			getnstimeofday(&tbefore);
 			dma_unmap_single_attrs(
 				dev, dma_addr, SZ_4K, DMA_TO_DEVICE,
 				extra_attrs[experiment]);
-			tafter = ktime_get();
-			diff = ktime_sub(tafter, tbefore);
-			ns = ktime_to_ns(diff);
+			getnstimeofday(&tafter);
+			diff = timespec_sub(tafter, tbefore);
+			ns = timespec_to_ns(&diff);
 			unmap_elapsed_ns[i] = ns;
 		}
 
@@ -730,6 +682,8 @@ static int iommu_debug_profiling_fast_dma_api_show(struct seq_file *s,
 		seq_printf(s, "] (avg: %zu)\n", unmap_avg);
 	}
 
+out_disable_config_clocks:
+	iommu_disable_config_clocks(domain);
 out_detach:
 	iommu_debug_dma_deconfigure(ddev);
 out_kfree:
@@ -753,8 +707,7 @@ static const struct file_operations iommu_debug_profiling_fast_dma_api_fops = {
 	.release = single_release,
 };
 
-static int __tlb_stress_sweep(struct device *dev, struct seq_file *s,
-				struct iommu_domain *domain, void *unused)
+static int __tlb_stress_sweep(struct device *dev, struct seq_file *s)
 {
 	int i, ret = 0;
 	u64 iova;
@@ -861,7 +814,7 @@ static unsigned long get_next_fib(struct fib_state *f)
  * Not actually random.  Just testing the fibs (and max - the fibs).
  */
 static int __rand_va_sweep(struct device *dev, struct seq_file *s,
-			   struct iommu_domain *domain, void *priv)
+			   const size_t size)
 {
 	u64 iova;
 	const u64 max = SZ_1G * 4ULL - 1;
@@ -869,7 +822,6 @@ static int __rand_va_sweep(struct device *dev, struct seq_file *s,
 	void *virt;
 	dma_addr_t dma_addr, dma_addr2;
 	struct fib_state fib;
-	const size_t size = (size_t)priv;
 
 	virt = (void *)__get_free_pages(GFP_KERNEL, get_order(size));
 	if (!virt) {
@@ -953,7 +905,7 @@ static int __check_mapping(struct device *dev, struct iommu_domain *domain,
 }
 
 static int __full_va_sweep(struct device *dev, struct seq_file *s,
-			   struct iommu_domain *domain, void *priv)
+			   const size_t size, struct iommu_domain *domain)
 {
 	u64 iova;
 	dma_addr_t dma_addr;
@@ -961,7 +913,6 @@ static int __full_va_sweep(struct device *dev, struct seq_file *s,
 	phys_addr_t phys;
 	const u64 max = SZ_1G * 4ULL - 1;
 	int ret = 0, i;
-	const size_t size = (size_t)priv;
 
 	virt = (void *)__get_free_pages(GFP_KERNEL, get_order(size));
 	if (!virt) {
@@ -1035,27 +986,29 @@ out:
 			seq_printf(s, fmt, ##__VA_ARGS__);	\
 		})
 
-static int __functional_dma_api_va_test(struct seq_file *s)
+static int __functional_dma_api_va_test(struct device *dev, struct seq_file *s,
+				     struct iommu_domain *domain, void *priv)
 {
-	int ret = 0;
-	size_t *sz;
-	size_t sizes[] = {SZ_4K, SZ_8K, SZ_16K, SZ_64K, 0};
-	struct iommu_debug_device *ddev = s->private;
-	struct device *dev = ddev->dev;
+	int i, j, ret = 0;
+	size_t *sz, *sizes = priv;
 
-	for (sz = sizes; *sz; ++sz) {
-		ds_printf(dev, s, "Full VA sweep @%s",
-			       _size_to_string(*sz));
-		if (__apply_to_new_mapping(s, __full_va_sweep, (void *)*sz)) {
-			ds_printf(dev, s, "  -> FAILED\n");
-			ret = -EINVAL;
-		} else {
-			ds_printf(dev, s, "  -> SUCCEEDED\n");
+	for (j = 0; j < 1; ++j) {
+		for (sz = sizes; *sz; ++sz) {
+			for (i = 0; i < 2; ++i) {
+				ds_printf(dev, s, "Full VA sweep @%s %d",
+					       _size_to_string(*sz), i);
+				if (__full_va_sweep(dev, s, *sz, domain)) {
+					ds_printf(dev, s, "  -> FAILED\n");
+					ret = -EINVAL;
+				} else {
+					ds_printf(dev, s, "  -> SUCCEEDED\n");
+				}
+			}
 		}
 	}
 
 	ds_printf(dev, s, "bonus map:");
-	if (__apply_to_new_mapping(s, __full_va_sweep, (void *)SZ_4K)) {
+	if (__full_va_sweep(dev, s, SZ_4K, domain)) {
 		ds_printf(dev, s, "  -> FAILED\n");
 		ret = -EINVAL;
 	} else {
@@ -1063,18 +1016,20 @@ static int __functional_dma_api_va_test(struct seq_file *s)
 	}
 
 	for (sz = sizes; *sz; ++sz) {
-		ds_printf(dev, s, "Rand VA sweep @%s",
-			   _size_to_string(*sz));
-		if (__apply_to_new_mapping(s, __rand_va_sweep, (void *)*sz)) {
-			ds_printf(dev, s, "  -> FAILED\n");
-			ret = -EINVAL;
-		} else {
-			ds_printf(dev, s, "  -> SUCCEEDED\n");
+		for (i = 0; i < 2; ++i) {
+			ds_printf(dev, s, "Rand VA sweep @%s %d",
+				   _size_to_string(*sz), i);
+			if (__rand_va_sweep(dev, s, *sz)) {
+				ds_printf(dev, s, "  -> FAILED\n");
+				ret = -EINVAL;
+			} else {
+				ds_printf(dev, s, "  -> SUCCEEDED\n");
+			}
 		}
 	}
 
 	ds_printf(dev, s, "TLB stress sweep");
-	if (__apply_to_new_mapping(s, __tlb_stress_sweep, NULL)) {
+	if (__tlb_stress_sweep(dev, s)) {
 		ds_printf(dev, s, "  -> FAILED\n");
 		ret = -EINVAL;
 	} else {
@@ -1082,7 +1037,7 @@ static int __functional_dma_api_va_test(struct seq_file *s)
 	}
 
 	ds_printf(dev, s, "second bonus map:");
-	if (__apply_to_new_mapping(s, __full_va_sweep, (void *)SZ_4K)) {
+	if (__full_va_sweep(dev, s, SZ_4K, domain)) {
 		ds_printf(dev, s, "  -> FAILED\n");
 		ret = -EINVAL;
 	} else {
@@ -1297,7 +1252,12 @@ static int __apply_to_new_mapping(struct seq_file *s,
 	}
 
 	dev_err_ratelimited(dev, "testing with pgtables at %pa\n", &pt_phys);
+	if (iommu_enable_config_clocks(domain)) {
+		ds_printf(dev, s, "Couldn't enable clocks\n");
+		goto out_release_mapping;
+	}
 	ret = fn(dev, s, domain, priv);
+	iommu_disable_config_clocks(domain);
 
 out_release_mapping:
 	iommu_debug_dma_deconfigure(ddev);
@@ -1310,11 +1270,12 @@ out:
 static int iommu_debug_functional_fast_dma_api_show(struct seq_file *s,
 						    void *ignored)
 {
+	size_t sizes[] = {SZ_4K, SZ_8K, SZ_16K, SZ_64K, 0};
 	int ret = 0;
 
 	ret |= __apply_to_new_mapping(s, __functional_dma_api_alloc_test, NULL);
 	ret |= __apply_to_new_mapping(s, __functional_dma_api_basic_test, NULL);
-	ret |=  __functional_dma_api_va_test(s);
+	ret |= __apply_to_new_mapping(s, __functional_dma_api_va_test, sizes);
 	return ret;
 }
 
@@ -1441,7 +1402,6 @@ static ssize_t iommu_debug_test_virt_addr_read(struct file *file,
 
 	memset(buf, 0, buf_len);
 
-	mutex_lock(&test_virt_addr_lock);
 	if (IS_ERR_OR_NULL(test_virt_addr))
 		test_virt_addr = kzalloc(SZ_1M, GFP_KERNEL);
 
@@ -1450,7 +1410,6 @@ static ssize_t iommu_debug_test_virt_addr_read(struct file *file,
 		strlcpy(buf, "FAIL\n", buf_len);
 	} else
 		snprintf(buf, buf_len, "0x%pK\n", test_virt_addr);
-	mutex_unlock(&test_virt_addr_lock);
 
 	return simple_read_from_buffer(ubuf, count, offset, buf, strlen(buf));
 }
@@ -1546,18 +1505,13 @@ static ssize_t iommu_debug_atos_write(struct file *file,
 		return -EINVAL;
 	}
 
-	if (!ddev->domain) {
-		pr_err_ratelimited("No domain. Did you already attach?\n");
-		return -EINVAL;
-	}
-
-	phys = iommu_iova_to_phys(ddev->domain, iova);
+	ddev->iova = iova;
+	phys = iommu_iova_to_phys(ddev->domain, ddev->iova);
 	pfn = __phys_to_pfn(phys);
 	if (!pfn_valid(pfn)) {
 		dev_err(ddev->dev, "Invalid ATOS operation page %pa\n", &phys);
 		return -EINVAL;
 	}
-	ddev->iova = iova;
 
 	pr_err_ratelimited("Saved iova=%pa for future ATOS commands\n", &iova);
 	return count;
@@ -1785,17 +1739,11 @@ static ssize_t iommu_debug_dma_map_write(struct file *file,
 	if (kstrtouint(comma2 + 1, 0, &attr))
 		goto invalid_format;
 
-	mutex_lock(&test_virt_addr_lock);
-	if (IS_ERR(test_virt_addr)) {
-		mutex_unlock(&test_virt_addr_lock);
+	if (IS_ERR(test_virt_addr))
 		goto allocation_failure;
-	}
 
-	if (!test_virt_addr) {
-		mutex_unlock(&test_virt_addr_lock);
+	if (!test_virt_addr)
 		goto missing_allocation;
-	}
-	mutex_unlock(&test_virt_addr_lock);
 
 	if (v_addr < test_virt_addr || v_addr + size > test_virt_addr + SZ_1M)
 		goto invalid_addr;
@@ -2024,12 +1972,102 @@ out:
 
 invalid_format:
 	pr_err_ratelimited("Invalid format. Expected: iova,len, dma attr\n");
-	return -EINVAL;
+	return retval;
 }
 
 static const struct file_operations iommu_debug_dma_unmap_fops = {
 	.open	= simple_open,
 	.write	= iommu_debug_dma_unmap_write,
+};
+
+static ssize_t iommu_debug_config_clocks_write(struct file *file,
+					       const char __user *ubuf,
+					       size_t count, loff_t *offset)
+{
+	char buf;
+	struct iommu_debug_device *ddev = file->private_data;
+	struct device *dev = ddev->dev;
+
+	/* we're expecting a single character plus (optionally) a newline */
+	if (count > 2) {
+		dev_err_ratelimited(dev, "Invalid value\n");
+		return -EINVAL;
+	}
+
+	if (!ddev->domain) {
+		dev_err_ratelimited(dev, "No domain. Did you already attach?\n");
+		return -EINVAL;
+	}
+
+	if (copy_from_user(&buf, ubuf, 1)) {
+		dev_err_ratelimited(dev, "Couldn't copy from user\n");
+		return -EFAULT;
+	}
+
+	mutex_lock(&ddev->clk_lock);
+	switch (buf) {
+	case '0':
+		if (ddev->clk_count == 0) {
+			dev_err_ratelimited(dev, "Config clocks already disabled\n");
+			break;
+		}
+
+		if (--ddev->clk_count > 0)
+			break;
+
+		dev_err_ratelimited(dev, "Disabling config clocks\n");
+		iommu_disable_config_clocks(ddev->domain);
+		break;
+	case '1':
+		if (ddev->clk_count++ > 0)
+			break;
+
+		dev_err_ratelimited(dev, "Enabling config clocks\n");
+		if (iommu_enable_config_clocks(ddev->domain))
+			dev_err_ratelimited(dev, "Failed!\n");
+		break;
+	default:
+		dev_err_ratelimited(dev, "Invalid value. Should be 0 or 1.\n");
+		mutex_unlock(&ddev->clk_lock);
+		return -EINVAL;
+	}
+	mutex_unlock(&ddev->clk_lock);
+
+	return count;
+}
+
+static const struct file_operations iommu_debug_config_clocks_fops = {
+	.open	= simple_open,
+	.write	= iommu_debug_config_clocks_write,
+};
+
+static ssize_t iommu_debug_trigger_fault_write(
+		struct file *file, const char __user *ubuf, size_t count,
+		loff_t *offset)
+{
+	struct iommu_debug_device *ddev = file->private_data;
+	unsigned long flags;
+
+	if (kstrtoul_from_user(ubuf, count, 0, &flags)) {
+		pr_err_ratelimited("Invalid flags format\n");
+		return -EFAULT;
+	}
+
+	mutex_lock(&ddev->state_lock);
+	if (!ddev->domain) {
+		pr_err_ratelimited("No domain. Did you already attach?\n");
+		mutex_unlock(&ddev->state_lock);
+		return -EINVAL;
+	}
+	iommu_trigger_fault(ddev->domain, flags);
+
+	mutex_unlock(&ddev->state_lock);
+	return count;
+}
+
+static const struct file_operations iommu_debug_trigger_fault_fops = {
+	.open	= simple_open,
+	.write	= iommu_debug_trigger_fault_write,
 };
 
 #ifdef CONFIG_ARM64_PTDUMP_CORE
@@ -2042,7 +2080,6 @@ static int ptdump_show(struct seq_file *s, void *v)
 
 	info->markers = (struct addr_marker[]){
 		{ 0,		"start" },
-		{ -1,		NULL},
 	};
 	info->base_addr	= 0;
 	info->mm = &mm;
@@ -2075,22 +2112,26 @@ static const struct file_operations ptdump_fops = {
  * device tree bindings described in
  * Documentation/devicetree/bindings/iommu/iommu.txt
  */
-static int iommu_debug_device_setup(struct device *dev)
+static int snarf_iommu_devices(struct device *dev, void *ignored)
 {
 	struct iommu_debug_device *ddev;
 	struct dentry *dir;
 
 	if (!of_find_property(dev->of_node, "iommus", NULL))
-		return -EINVAL;
+		return 0;
+
+	if (!of_device_is_compatible(dev->of_node, "iommu-debug-test"))
+		return 0;
 
 	/* Hold a reference count */
 	if (!iommu_group_get(dev))
-		return -ENODEV;
+		return 0;
 
 	ddev = kzalloc(sizeof(*ddev), GFP_KERNEL);
 	if (!ddev)
-		return -ENOMEM;
+		return -ENODEV;
 
+	mutex_init(&ddev->clk_lock);
 	mutex_init(&ddev->state_lock);
 	ddev->dev = dev;
 	dir = debugfs_create_dir(dev_name(dev), debugfs_tests_dir);
@@ -2226,10 +2267,24 @@ static int iommu_debug_device_setup(struct device *dev)
 		goto err_rmdir;
 	}
 
+	if (!debugfs_create_file("config_clocks", 0200, dir, ddev,
+				 &iommu_debug_config_clocks_fops)) {
+		pr_err_ratelimited("Couldn't create iommu/devices/%s/config_clocks debugfs file\n",
+		       dev_name(dev));
+		goto err_rmdir;
+	}
+
+	if (!debugfs_create_file("trigger-fault", 0200, dir, ddev,
+				 &iommu_debug_trigger_fault_fops)) {
+		pr_err_ratelimited("Couldn't create iommu/devices/%s/trigger-fault debugfs file\n",
+		       dev_name(dev));
+		goto err_rmdir;
+	}
+
 #ifdef CONFIG_ARM64_PTDUMP_CORE
 	if (!debugfs_create_file("iommu_page_tables", 0200, dir, ddev,
 			   &ptdump_fops)) {
-		pr_err_ratelimited("Couldn't create iommu/devices/%s/iommu_page_tables debugfs file\n",
+		pr_err_ratelimited("Couldn't create iommu/devices/%s/trigger-fault debugfs file\n",
 		       dev_name(dev));
 		goto err_rmdir;
 	}
@@ -2247,13 +2302,15 @@ err:
 
 static int iommu_debug_init_tests(void)
 {
-	debugfs_tests_dir = debugfs_create_dir("tests", iommu_debugfs_dir);
+	debugfs_tests_dir = debugfs_create_dir("tests",
+					       iommu_debugfs_top);
 	if (!debugfs_tests_dir) {
 		pr_err_ratelimited("Couldn't create iommu/tests debugfs directory\n");
 		return -ENODEV;
 	}
 
-	return 0;
+	return bus_for_each_dev(&platform_bus_type, NULL, NULL,
+				snarf_iommu_devices);
 }
 
 static void iommu_debug_destroy_tests(void)
@@ -2270,16 +2327,7 @@ static inline void iommu_debug_destroy_tests(void) { }
  * so that our tests can run without any client drivers, and our tests rely
  * on parsing the device tree for nodes with the `iommus' property.
  */
-static int iommu_debug_probe(struct platform_device *pdev)
-{
-	return iommu_debug_device_setup(&pdev->dev);
-}
-
-/*
- * We'll let the call to iommu_debug_destroy_tests() handle getting rid of
- * all the directories that were created.
- */
-static int iommu_debug_remove(struct platform_device *pdev)
+static int iommu_debug_pass(struct platform_device *pdev)
 {
 	return 0;
 }
@@ -2290,8 +2338,8 @@ static const struct of_device_id iommu_debug_of_match[] = {
 };
 
 static struct platform_driver iommu_debug_driver = {
-	.probe = iommu_debug_probe,
-	.remove = iommu_debug_remove,
+	.probe = iommu_debug_pass,
+	.remove = iommu_debug_pass,
 	.driver = {
 		.name = "iommu-debug",
 		.of_match_table = iommu_debug_of_match,
@@ -2300,16 +2348,13 @@ static struct platform_driver iommu_debug_driver = {
 
 static int iommu_debug_init(void)
 {
-	int ret;
+	if (platform_driver_register(&iommu_debug_driver))
+		return -ENODEV;
 
-	ret = iommu_debug_init_tests();
-	if (ret)
-		return ret;
+	if (iommu_debug_init_tests())
+		return -ENODEV;
 
-	ret = platform_driver_register(&iommu_debug_driver);
-	if (ret)
-		iommu_debug_destroy_tests();
-	return ret;
+	return 0;
 }
 
 static void iommu_debug_exit(void)

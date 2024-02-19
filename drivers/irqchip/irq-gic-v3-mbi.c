@@ -105,11 +105,6 @@ static int mbi_irq_domain_alloc(struct irq_domain *domain, unsigned int virq,
 
 	hwirq = mbi->spi_start + offset;
 
-	err = iommu_dma_prepare_msi(info->desc,
-				    mbi_phys_base + GICD_SETSPI_NSR);
-	if (err)
-		return err;
-
 	for (i = 0; i < nr_irqs; i++) {
 		err = mbi_irq_gic_domain_alloc(domain, virq + i, hwirq + i);
 		if (err)
@@ -148,7 +143,7 @@ static void mbi_compose_msi_msg(struct irq_data *data, struct msi_msg *msg)
 	msg[0].address_lo = lower_32_bits(mbi_phys_base + GICD_SETSPI_NSR);
 	msg[0].data = data->parent_data->hwirq;
 
-	iommu_dma_compose_msi_msg(irq_data_get_msi_desc(data), msg);
+	iommu_dma_map_msi_msg(data->irq, msg);
 }
 
 #ifdef CONFIG_PCI_MSI
@@ -208,7 +203,7 @@ static void mbi_compose_mbi_msg(struct irq_data *data, struct msi_msg *msg)
 	msg[1].address_lo = lower_32_bits(mbi_phys_base + GICD_CLRSPI_NSR);
 	msg[1].data = data->parent_data->hwirq;
 
-	iommu_dma_compose_msi_msg(irq_data_get_msi_desc(data), &msg[1]);
+	iommu_dma_map_msi_msg(data->irq, &msg[1]);
 }
 
 /* Platform-MSI specific irqchip */

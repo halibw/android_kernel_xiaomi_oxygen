@@ -332,9 +332,8 @@ static inline void dma_set_coherent_hint_cached(struct device *dev,
 
 static inline const struct dma_map_ops *get_dma_ops(struct device *dev)
 {
-	if (dev->dma_ops)
-		return dev->dma_ops;
-	return get_arch_dma_ops(dev->bus);
+	// halibw
+	return dev->dma_ops;
 }
 
 static inline void set_dma_ops(struct device *dev,
