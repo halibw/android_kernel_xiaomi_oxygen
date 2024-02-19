@@ -1012,8 +1012,10 @@ static int gic_irq_domain_translate(struct irq_domain *d,
 
 		*type = fwspec->param[2] & IRQ_TYPE_SENSE_MASK;
 
+#if !IS_ENABLED(CONFIG_MACH_XIAOMI_OXYGEN)
 		/* Make it clear that broken DTs are... broken */
 		WARN_ON(*type == IRQ_TYPE_NONE);
+#endif
 		return 0;
 	}
 
