@@ -471,9 +471,8 @@
 		qcom,msm-bus,vectors-KBps =
 			<1 618 0 0>,            /* No vote */
 			<1 618 0 800>;          /* 100 MB/s */
+		clock-names = "km_clk_src";
 		clocks = <&clock_gcc clk_gcc_prng_ahb_clk>;
-		clock-names = "iface_clk";
-		status = "okay";
 	};
 
 	qcom_crypto: qcrypto@720000 {
