@@ -14,6 +14,8 @@
 #include "skeleton64.dtsi"
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/spmi/spmi.h>
+#include <dt-bindings/interconnect/qcom,icc.h>
+#include <dt-bindings/interconnect/qcom,msm8953.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 #include <dt-bindings/regulator/qcom,rpm-smd-regulator.h>
 #include <dt-bindings/msm/msm-bus-ids.h>
@@ -1547,6 +1549,51 @@
 			compatible = "qcom,msm-imem-diag-dload";
 			reg = <0xc8 200>;
 		};
+	};
+
+	bimc: interconnect-bimc@400000 {
+		compatible = "qcom,msm8953-bimc";
+		reg = <0x400000 0x5A000>;
+
+		clock-names = "bus", "bus_a";
+		clocks = <&clock_gcc clk_bimc_clk>,
+			 <&clock_gcc clk_bimc_a_clk>;
+
+		#interconnect-cells = <1>;
+	};
+
+	pcnoc: interconnect-pcnoc@500000 {
+		compatible = "qcom,msm8953-pcnoc";
+		reg = <0x500000 0x12080>;
+
+		clock-names = "bus", "bus_a", "pcnoc_usb3_axi";
+		clocks = <&clock_gcc clk_pcnoc_clk>,
+			 <&clock_gcc clk_pcnoc_a_clk>,
+			 <&clock_gcc clk_gcc_pcnoc_usb3_axi_clk>;
+
+		#interconnect-cells = <1>;
+	};
+
+	snoc: interconnect-snoc@580000 {
+		compatible = "qcom,msm8953-snoc";
+		reg = <0x580000 0x16080>;
+
+		clock-names = "bus", "bus_a";
+		clocks = <&clock_gcc clk_snoc_clk>,
+			 <&clock_gcc clk_snoc_a_clk>;
+
+		#interconnect-cells = <1>;
+	};
+
+	sysmmnoc: interconnect-snoc-mm@580000 {
+		compatible = "qcom,msm8953-sysmmnoc";
+		reg = <0x580000 0x16080>;
+
+		clock-names = "bus", "bus_a";
+		clocks = <&clock_gcc clk_sysmmnoc_clk>,
+			 <&clock_gcc clk_sysmmnoc_a_clk>;
+
+		#interconnect-cells = <1>;
 	};
 
 	qcom,memshare {
