@@ -30,6 +30,19 @@ config INTERCONNECT_QCOM_HOLI
 	  aggreagates the cosumer bandwidth requests to satisfy constraints
 	  placed on Network-on-Chip performance states.
 
+config INTERCONNECT_QCOM_MSM8953
+	tristate "Qualcomm MSM8953 interconnect driver"
+        depends on INTERCONNECT_QCOM
+        depends on MSM_RPM_SMD
+        select INTERCONNECT_QCOM_RPM
+        select INTERCONNECT_QCOM_QOS
+	select INTERCONNECT_QCOM_SMD_RPM
+        help
+          This is a driver for the Qualcomm Technologies, Inc. Network-on-Chip
+          on msm8953-based platforms. The interconnect provider collects and
+          aggreagates the cosumer bandwidth requests to satisfy constraints
+          placed on Network-on-Chip performance states.
+
 config INTERCONNECT_QCOM_MONACO
 	tristate "MONACO interconnect driver"
 	depends on INTERCONNECT_QCOM

@@ -21,6 +21,7 @@ qnoc-qos-obj			:= qnoc-qos.o
 
 obj-$(CONFIG_INTERCONNECT_QCOM_DIREWOLF) += qnoc-direwolf.o
 obj-$(CONFIG_INTERCONNECT_QCOM_HOLI) += qnoc-holi.o
+obj-$(CONFIG_INTERCONNECT_QCOM_MSM8953) += msm8953.o
 obj-$(CONFIG_INTERCONNECT_QCOM_OSM_L3) += osm-l3.o
 obj-$(CONFIG_INTERCONNECT_QCOM_MONACO) += qnoc-monaco.o
 obj-$(CONFIG_INTERCONNECT_QCOM_QCS404) += qnoc-qcs404.o
