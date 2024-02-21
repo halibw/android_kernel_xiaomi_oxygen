@@ -427,6 +427,7 @@ int adreno_coresight_init(struct adreno_device *adreno_dev)
 	for_each_child_of_node(node, child) {
 		memset(&desc, 0, sizeof(desc));
 		pdata = devm_kzalloc(&device->pdev->dev, sizeof(*pdata), GFP_KERNEL);
+		desc.pdata = pdata;
 
 		ret = of_get_coresight_platform_data(&device->pdev->dev,
                                 pdata);
