@@ -1,11 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Copyright (c) 2002,2007-2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2002, 2007-2020, The Linux Foundation. All rights reserved.
  */
 #ifndef __KGSL_SHAREDMEM_H
 #define __KGSL_SHAREDMEM_H
 
-#include <linux/bitfield.h>
 #include <linux/dma-mapping.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
@@ -20,21 +19,18 @@ struct kgsl_process_private;
 #define KGSL_CACHE_OP_FLUSH     0x02
 #define KGSL_CACHE_OP_CLEAN     0x03
 
+int kgsl_sharedmem_alloc_contig(struct kgsl_device *device,
+			struct kgsl_memdesc *memdesc,
+			uint64_t size);
+
 void kgsl_sharedmem_free(struct kgsl_memdesc *memdesc);
 
 int kgsl_sharedmem_readl(const struct kgsl_memdesc *memdesc,
 			uint32_t *dst,
 			uint64_t offsetbytes);
 
-/**
- * kgsl_sharedmem_writel - write a 32 bit value to a shared memory object
- * @memdesc: Pointer to a GPU memory object
- * @offsetbytes: Offset inside of @memdesc to write to
- * @src: Value to write
- *
- * Write @src to @offsetbytes from the start of @memdesc
- */
-void kgsl_sharedmem_writel(const struct kgsl_memdesc *memdesc,
+int kgsl_sharedmem_writel(struct kgsl_device *device,
+			const struct kgsl_memdesc *memdesc,
 			uint64_t offsetbytes,
 			uint32_t src);
 
@@ -42,17 +38,15 @@ int kgsl_sharedmem_readq(const struct kgsl_memdesc *memdesc,
 			uint64_t *dst,
 			uint64_t offsetbytes);
 
-/**
- * kgsl_sharedmem_writeq - write a 64 bit value to a shared memory object
- * @memdesc: Pointer to a GPU memory object
- * @offsetbytes: Offset inside of @memdesc to write to
- * @src: Value to write
- *
- * Write @src to @offsetbytes from the start of @memdesc
- */
-void kgsl_sharedmem_writeq(const struct kgsl_memdesc *memdesc,
+int kgsl_sharedmem_writeq(struct kgsl_device *device,
+			const struct kgsl_memdesc *memdesc,
 			uint64_t offsetbytes,
 			uint64_t src);
+
+int kgsl_sharedmem_set(struct kgsl_device *device,
+			const struct kgsl_memdesc *memdesc,
+			uint64_t offsetbytes, unsigned int value,
+			uint64_t sizebytes);
 
 int kgsl_cache_range_op(struct kgsl_memdesc *memdesc,
 			uint64_t offset, uint64_t size,
@@ -68,85 +62,40 @@ void kgsl_process_uninit_sysfs(struct kgsl_process_private *private);
 int kgsl_sharedmem_init_sysfs(void);
 void kgsl_sharedmem_uninit_sysfs(void);
 
+int kgsl_allocate_user(struct kgsl_device *device,
+		struct kgsl_memdesc *memdesc,
+		uint64_t size, uint64_t flags);
+
 void kgsl_get_memory_usage(char *str, size_t len, uint64_t memflags);
+
+int kgsl_sharedmem_page_alloc_user(struct kgsl_memdesc *memdesc,
+				uint64_t size);
 
 void kgsl_free_secure_page(struct page *page);
 
 struct page *kgsl_alloc_secure_page(void);
 
 /**
- * kgsl_allocate_user - Allocate user visible GPU memory
- * @device: A GPU device handle
- * @memdesc: Memory descriptor for the object
- * @size: Size of the allocation in bytes
- * @flags: Control flags for the allocation
- * @priv: Internal flags for the allocation
+ * kgsl_free_pages() - Free pages in the pages array
+ * @memdesc: memdesc that has the array to be freed
  *
- * Allocate GPU memory on behalf of the user.
- * Return: 0 on success or negative on failure.
+ * Free the pages in the pages array of memdesc. If pool
+ * is configured, pages are added back to the pool.
+ * If shmem is used for allocation, kgsl refcount on the page
+ * is decremented.
  */
-int kgsl_allocate_user(struct kgsl_device *device, struct kgsl_memdesc *memdesc,
-		u64 size, u64 flags, u32 priv);
+void kgsl_free_pages(struct kgsl_memdesc *memdesc);
 
 /**
- * kgsl_allocate_kernel - Allocate kernel visible GPU memory
- * @device: A GPU device handle
- * @memdesc: Memory descriptor for the object
- * @size: Size of the allocation in bytes
- * @flags: Control flags for the allocation
- * @priv: Internal flags for the allocation
+ * kgsl_free_pages_from_sgt() - Free scatter-gather list
+ * @memdesc: pointer of the memdesc which has the sgt to be freed
  *
- * Allocate GPU memory on for use by the kernel. Kernel objects are
- * automatically mapped into the kernel address space (except for secure).
- * Return: 0 on success or negative on failure.
+ * Free the sg list by collapsing any physical adjacent pages.
+ * If pool is configured, pages are added back to the pool.
+ * If shmem is used for allocation, kgsl refcount on the page
+ * is decremented.
  */
-int kgsl_allocate_kernel(struct kgsl_device *device,
-		struct kgsl_memdesc *memdesc, u64 size, u64 flags, u32 priv);
-
-/**
- * kgsl_allocate_global - Allocate a global GPU memory object
- * @device: A GPU device handle
- * @size: Size of the allocation in bytes
- * @padding: Amount of extra adding to add to the VA allocation
- * @flags: Control flags for the allocation
- * @priv: Internal flags for the allocation
- * @name: Name of the allocation (for the debugfs file)
- *
- * Allocate a global GPU object for use by all processes. The buffer is
- * automatically mapped into the kernel address space and added to the list of
- * global buffers that get mapped into each newly created pagetable.
- * Return: The memory descriptor on success or a ERR_PTR encoded error on
- * failure.
- */
-struct kgsl_memdesc *kgsl_allocate_global(struct kgsl_device *device,
-		u64 size, u32 padding, u64 flags, u32 priv, const char *name);
-
-/**
- * kgsl_allocate_global_fixed - Allocate a global GPU memory object from a fixed
- * region defined in the device tree
- * @device: A GPU device handle
- * @size: Size of the allocation in bytes
- * @flags: Control flags for the allocation
- * @priv: Internal flags for the allocation
- *
- * Allocate a global GPU object for use by all processes. The buffer is
- * added to the list of global buffers that get mapped into each newly created
- * pagetable.
- *
- * Return: The memory descriptor on success or a ERR_PTR encoded error on
- * failure.
- */
-struct kgsl_memdesc *kgsl_allocate_global_fixed(struct kgsl_device *device,
-		const char *resource, const char *name);
-
-/**
- * kgsl_free_globals - Free all global objects
- * @device: A GPU device handle
- *
- * Free all the global buffer objects. Should only be called during shutdown
- * after the pagetables have been freed
- */
-void kgsl_free_globals(struct kgsl_device *device);
+void kgsl_free_pages_from_sgt(struct kgsl_memdesc *memdesc);
 
 #define MEMFLAGS(_flags, _mask, _shift) \
 	((unsigned int) (((_flags) & (_mask)) >> (_shift)))
@@ -274,6 +223,17 @@ kgsl_memdesc_has_guard_page(const struct kgsl_memdesc *memdesc)
 	return (memdesc->priv & KGSL_MEMDESC_GUARD_PAGE) != 0;
 }
 
+/**
+ * kgsl_memdesc_is_reclaimed - check if a buffer is reclaimed
+ * @memdesc: the memdesc
+ *
+ * Return: true if the memdesc pages were reclaimed, false otherwise
+ */
+static inline bool kgsl_memdesc_is_reclaimed(const struct kgsl_memdesc *memdesc)
+{
+	return memdesc && (memdesc->priv & KGSL_MEMDESC_RECLAIMED);
+}
+
 /*
  * kgsl_memdesc_guard_page_size - returns guard page size
  * @memdesc - the memdesc
@@ -285,6 +245,12 @@ kgsl_memdesc_guard_page_size(const struct kgsl_memdesc *memdesc)
 {
 	if (!kgsl_memdesc_has_guard_page(memdesc))
 		return 0;
+
+	if (kgsl_memdesc_is_secured(memdesc)) {
+		if (memdesc->pagetable != NULL &&
+				memdesc->pagetable->mmu != NULL)
+			return memdesc->pagetable->mmu->secure_align_mask + 1;
+	}
 
 	return PAGE_SIZE;
 }
@@ -314,6 +280,36 @@ kgsl_memdesc_footprint(const struct kgsl_memdesc *memdesc)
 	return ALIGN(memdesc->size + kgsl_memdesc_guard_page_size(memdesc),
 		PAGE_SIZE);
 }
+
+/*
+ * kgsl_allocate_global() - Allocate GPU accessible memory that will be global
+ * across all processes
+ * @device: The device pointer to which the memdesc belongs
+ * @memdesc: Pointer to a KGSL memory descriptor for the memory allocation
+ * @size: size of the allocation
+ * @flags: Allocation flags that control how the memory is mapped
+ * @priv: Priv flags that controls memory attributes
+ *
+ * Allocate contiguous memory for internal use and add the allocation to the
+ * list of global pagetable entries that will be mapped at the same address in
+ * all pagetables.  This is for use for device wide GPU allocations such as
+ * ringbuffers.
+ */
+int kgsl_allocate_global(struct kgsl_device *device,
+	struct kgsl_memdesc *memdesc, uint64_t size, uint64_t flags,
+	unsigned int priv, const char *name);
+
+/**
+ * kgsl_free_global() - Free a device wide GPU allocation and remove it from the
+ * global pagetable entry list
+ *
+ * @device: Pointer to the device
+ * @memdesc: Pointer to the GPU memory descriptor to free
+ *
+ * Remove the specific memory descriptor from the global pagetable entry list
+ * and free it
+ */
+void kgsl_free_global(struct kgsl_device *device, struct kgsl_memdesc *memdesc);
 
 void kgsl_sharedmem_set_noretry(bool val);
 bool kgsl_sharedmem_get_noretry(void);
@@ -361,18 +357,86 @@ static inline void kgsl_free_sgt(struct sg_table *sgt)
 	}
 }
 
-/**
- * kgsl_cachemode_is_cached - Return true if the passed flags indicate a cached
- * buffer
- * @flags: A bitmask of KGSL_MEMDESC_ flags
- *
- * Return: true if the flags indicate a cached buffer
- */
-static inline bool kgsl_cachemode_is_cached(u64 flags)
-{
-	u64 mode = FIELD_GET(KGSL_CACHEMODE_MASK, flags);
+#include "kgsl_pool.h"
 
-	return (mode != KGSL_CACHEMODE_UNCACHED &&
-		mode != KGSL_CACHEMODE_WRITECOMBINE);
+/**
+ * kgsl_get_page_size() - Get supported pagesize
+ * @size: Size of the page
+ * @align: Desired alignment of the size
+ *
+ * Return supported pagesize
+ */
+#ifndef CONFIG_ALLOC_BUFFERS_IN_4K_CHUNKS
+static inline int kgsl_get_page_size(size_t size, unsigned int align,
+			struct kgsl_memdesc *memdesc)
+{
+	if (memdesc->priv & KGSL_MEMDESC_USE_SHMEM)
+		return PAGE_SIZE;
+
+	if (align >= ilog2(SZ_1M) && size >= SZ_1M &&
+		kgsl_pool_avaialable(SZ_1M))
+		return SZ_1M;
+	else if (align >= ilog2(SZ_64K) && size >= SZ_64K &&
+		kgsl_pool_avaialable(SZ_64K))
+		return SZ_64K;
+	else if (align >= ilog2(SZ_8K) && size >= SZ_8K &&
+		kgsl_pool_avaialable(SZ_8K))
+		return SZ_8K;
+	else
+		return PAGE_SIZE;
 }
+#else
+static inline int kgsl_get_page_size(size_t size, unsigned int align)
+{
+	return PAGE_SIZE;
+}
+#endif
+
+/**
+ * kgsl_gfp_mask() - get gfp_mask to be used
+ * @page_order: order of the page
+ *
+ * Get the gfp_mask to be used for page allocation
+ * based on the order of the page
+ *
+ * Return appropriate gfp_mask
+ */
+unsigned int kgsl_gfp_mask(unsigned int page_order);
+
+/**
+ * kgsl_zero_page() - zero out a page
+ * @p: pointer to the struct page
+ * @order: order of the page
+ *
+ * Map a page into kernel and zero it out
+ */
+void kgsl_zero_page(struct page *page, unsigned int order);
+
+/**
+ * kgsl_flush_page - flush a page
+ * @page: pointer to the struct page
+ *
+ * Map a page into kernel and flush it
+ */
+void kgsl_flush_page(struct page *page);
+
+/**
+ * struct kgsl_process_attribute - basic attribute for a process
+ * @attr: Underlying struct attribute
+ * @show: Attribute show function
+ * @store: Attribute store function
+ */
+struct kgsl_process_attribute {
+	struct attribute attr;
+	ssize_t (*show)(struct kobject *kobj,
+			struct kgsl_process_attribute *attr, char *buf);
+	ssize_t (*store)(struct kobject *kobj,
+		struct kgsl_process_attribute *attr, const char *buf,
+		ssize_t count);
+};
+
+#define PROCESS_ATTR(_name, _mode, _show, _store) \
+	static struct kgsl_process_attribute attr_##_name = \
+			__ATTR(_name, _mode, _show, _store)
+
 #endif /* __KGSL_SHAREDMEM_H */

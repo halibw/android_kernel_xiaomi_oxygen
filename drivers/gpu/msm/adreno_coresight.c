@@ -1,18 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2013-2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2013-2019, The Linux Foundation. All rights reserved.
  */
 
 #include <linux/coresight.h>
 #include <linux/of.h>
-#include <linux/of_platform.h>
 
 #include "adreno.h"
-
-enum gpu_coresight_sources {
-	GPU_CORESIGHT_GX = 0,
-	GPU_CORESIGHT_CX = 1,
-};
 
 #define TO_ADRENO_CORESIGHT_ATTR(_attr) \
 	container_of(_attr, struct adreno_coresight_attr, attr)
@@ -60,8 +54,8 @@ ssize_t adreno_coresight_show_register(struct device *dev,
 		 */
 
 		if (device->state == KGSL_STATE_ACTIVE ||
-				kgsl_state_is_nap_or_minbw(device)) {
-			if (!adreno_active_count_get(adreno_dev)) {
+			device->state == KGSL_STATE_NAP) {
+			if (!kgsl_active_count_get(device)) {
 				if (!is_cx)
 					kgsl_regread(device, cattr->reg->offset,
 						&cattr->reg->value);
@@ -69,7 +63,7 @@ ssize_t adreno_coresight_show_register(struct device *dev,
 					adreno_cx_dbgc_regread(device,
 						cattr->reg->offset,
 						&cattr->reg->value);
-				adreno_active_count_put(adreno_dev);
+				kgsl_active_count_put(device);
 			}
 		}
 
@@ -115,8 +109,8 @@ ssize_t adreno_coresight_store_register(struct device *dev,
 
 	/* Program the hardware if it is not power collapsed */
 	if (device->state == KGSL_STATE_ACTIVE ||
-			kgsl_state_is_nap_or_minbw(device)) {
-		if (!adreno_active_count_get(adreno_dev)) {
+		device->state == KGSL_STATE_NAP) {
+		if (!kgsl_active_count_get(device)) {
 			if (!is_cx)
 				kgsl_regwrite(device, cattr->reg->offset,
 					cattr->reg->value);
@@ -125,7 +119,7 @@ ssize_t adreno_coresight_store_register(struct device *dev,
 					cattr->reg->offset,
 					cattr->reg->value);
 
-			adreno_active_count_put(adreno_dev);
+			kgsl_active_count_put(device);
 		}
 	}
 
@@ -134,17 +128,25 @@ out:
 	return size;
 }
 
-/*
- * This is a generic function to disable coresight debug bus on Adreno
- * devices. This function in turn calls the device specific function
- * through the gpudev hook.
+/**
+ * adreno_coresight_disable() - Generic function to disable coresight debugging
+ * @csdev: Pointer to coresight's device struct
+ *
+ * This is a generic function to disable coresight debug bus on adreno
+ * devices. This should be used in all cases of disabling
+ * coresight debug bus for adreno devices. This function in turn calls
+ * the adreno device specific function through the gpudev hook.
+ * This function is registered as the coresight disable function
+ * with coresight driver. It should only be called through coresight driver
+ * as that would ensure that the necessary setup required to be done on
+ * coresight driver's part is also done.
  */
 static void adreno_coresight_disable(struct coresight_device *csdev,
 					struct perf_event *event)
 {
 	struct kgsl_device *device = dev_get_drvdata(csdev->dev.parent);
 	struct adreno_device *adreno_dev;
-	const struct adreno_gpudev *gpudev;
+	struct adreno_gpudev *gpudev;
 	struct adreno_coresight *coresight;
 	int i, cs_id;
 
@@ -166,7 +168,7 @@ static void adreno_coresight_disable(struct coresight_device *csdev,
 
 	mutex_lock(&device->mutex);
 
-	if (!adreno_active_count_get(adreno_dev)) {
+	if (!kgsl_active_count_get(device)) {
 		if (cs_id == GPU_CORESIGHT_GX)
 			for (i = 0; i < coresight->count; i++)
 				kgsl_regwrite(device,
@@ -176,7 +178,7 @@ static void adreno_coresight_disable(struct coresight_device *csdev,
 				adreno_cx_dbgc_regwrite(device,
 					coresight->registers[i].offset, 0);
 
-		adreno_active_count_put(adreno_dev);
+		kgsl_active_count_put(device);
 	}
 
 	if (cs_id == GPU_CORESIGHT_GX)
@@ -187,11 +189,17 @@ static void adreno_coresight_disable(struct coresight_device *csdev,
 	mutex_unlock(&device->mutex);
 }
 
+/**
+ * _adreno_coresight_get_and_clear(): Save the current value of coresight
+ * registers and clear the registers subsequently. Clearing registers
+ * has the effect of disabling coresight.
+ * @adreno_dev: Pointer to adreno device struct
+ */
 static int _adreno_coresight_get_and_clear(struct adreno_device *adreno_dev,
 						int cs_id)
 {
 	int i;
-	const struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
+	struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct adreno_coresight *coresight = gpudev->coresight[cs_id];
 
@@ -225,7 +233,7 @@ static int _adreno_coresight_get_and_clear(struct adreno_device *adreno_dev,
 
 static int _adreno_coresight_set(struct adreno_device *adreno_dev, int cs_id)
 {
-	const struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
+	struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct adreno_coresight *coresight = gpudev->coresight[cs_id];
 	int i;
@@ -245,13 +253,23 @@ static int _adreno_coresight_set(struct adreno_device *adreno_dev, int cs_id)
 	}
 	return 0;
 }
-/* Generic function to enable coresight debug bus on adreno devices */
+/**
+ * adreno_coresight_enable() - Generic function to enable coresight debugging
+ * @csdev: Pointer to coresight's device struct
+ *
+ * This is a generic function to enable coresight debug bus on adreno
+ * devices. This should be used in all cases of enabling
+ * coresight debug bus for adreno devices. This function is registered as the
+ * coresight enable function with coresight driver. It should only be called
+ * through coresight driver as that would ensure that the necessary setup
+ * required to be done on coresight driver's part is also done.
+ */
 static int adreno_coresight_enable(struct coresight_device *csdev,
 				struct perf_event *event, u32 mode)
 {
 	struct kgsl_device *device = dev_get_drvdata(csdev->dev.parent);
 	struct adreno_device *adreno_dev;
-	const struct adreno_gpudev *gpudev;
+	struct adreno_gpudev *gpudev;
 	struct adreno_coresight *coresight;
 	int ret = 0, adreno_dev_flag = -EINVAL, cs_id;
 
@@ -289,10 +307,10 @@ static int adreno_coresight_enable(struct coresight_device *csdev,
 				coresight->registers[i].initial;
 
 		if (kgsl_state_is_awake(device)) {
-			ret = adreno_active_count_get(adreno_dev);
+			ret = kgsl_active_count_get(device);
 			if (!ret) {
 				ret = _adreno_coresight_set(adreno_dev, cs_id);
-				adreno_active_count_put(adreno_dev);
+				kgsl_active_count_put(device);
 			}
 		}
 	}
@@ -302,28 +320,57 @@ static int adreno_coresight_enable(struct coresight_device *csdev,
 	return ret;
 }
 
+/**
+ * adreno_coresight_stop() - Reprogram coresight registers after power collapse
+ * @adreno_dev: Pointer to the adreno device structure
+ *
+ * Cache the current coresight register values so they can be restored after
+ * power collapse
+ */
 void adreno_coresight_stop(struct adreno_device *adreno_dev)
 {
-	if (test_bit(ADRENO_DEVICE_CORESIGHT, &adreno_dev->priv))
-		_adreno_coresight_get_and_clear(adreno_dev, GPU_CORESIGHT_GX);
+	int i, adreno_dev_flag = -EINVAL;
 
-	if (test_bit(ADRENO_DEVICE_CORESIGHT_CX, &adreno_dev->priv))
-		_adreno_coresight_get_and_clear(adreno_dev, GPU_CORESIGHT_CX);
+	for (i = 0; i < GPU_CORESIGHT_MAX; ++i) {
+		if (i == GPU_CORESIGHT_GX)
+			adreno_dev_flag = ADRENO_DEVICE_CORESIGHT;
+		else if (i == GPU_CORESIGHT_CX)
+			adreno_dev_flag = ADRENO_DEVICE_CORESIGHT_CX;
+		else
+			return;
+
+		if (test_bit(adreno_dev_flag, &adreno_dev->priv))
+			_adreno_coresight_get_and_clear(adreno_dev, i);
+	}
 }
 
+/**
+ * adreno_coresight_start() - Reprogram coresight registers after power collapse
+ * @adreno_dev: Pointer to the adreno device structure
+ *
+ * Reprogram the cached values to the coresight registers on power up
+ */
 void adreno_coresight_start(struct adreno_device *adreno_dev)
 {
-	if (test_bit(ADRENO_DEVICE_CORESIGHT, &adreno_dev->priv))
-		_adreno_coresight_set(adreno_dev, GPU_CORESIGHT_GX);
+	int i, adreno_dev_flag = -EINVAL;
 
-	if (test_bit(ADRENO_DEVICE_CORESIGHT_CX, &adreno_dev->priv))
-		_adreno_coresight_set(adreno_dev, GPU_CORESIGHT_CX);
+	for (i = 0; i < GPU_CORESIGHT_MAX; ++i) {
+		if (i == GPU_CORESIGHT_GX)
+			adreno_dev_flag = ADRENO_DEVICE_CORESIGHT;
+		else if (i == GPU_CORESIGHT_CX)
+			adreno_dev_flag = ADRENO_DEVICE_CORESIGHT_CX;
+		else
+			return;
+
+		if (test_bit(adreno_dev_flag, &adreno_dev->priv))
+			_adreno_coresight_set(adreno_dev, i);
+	}
 }
 
 static int adreno_coresight_trace_id(struct coresight_device *csdev)
 {
 	struct kgsl_device *device = dev_get_drvdata(csdev->dev.parent);
-	const struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(ADRENO_DEVICE(device));
+	struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(ADRENO_DEVICE(device));
 	int cs_id;
 
 	cs_id = adreno_coresight_identify(dev_name(&csdev->dev));
@@ -346,62 +393,78 @@ static const struct coresight_ops adreno_coresight_ops = {
 
 void adreno_coresight_remove(struct adreno_device *adreno_dev)
 {
-	int i;
+	int i, adreno_dev_flag = -EINVAL;
 
-	for (i = 0; i < ARRAY_SIZE(adreno_dev->csdev); i++)
-		if (!IS_ERR_OR_NULL(adreno_dev->csdev[i]))
+	for (i = 0; i < GPU_CORESIGHT_MAX; ++i) {
+		if (i == GPU_CORESIGHT_GX)
+			adreno_dev_flag = ADRENO_DEVICE_CORESIGHT;
+		else if (i == GPU_CORESIGHT_CX)
+			adreno_dev_flag = ADRENO_DEVICE_CORESIGHT_CX;
+		else
+			return;
+
+		if (test_bit(adreno_dev_flag, &adreno_dev->priv)) {
 			coresight_unregister(adreno_dev->csdev[i]);
+			adreno_dev->csdev[i] = NULL;
+		}
+	}
 }
 
-static struct coresight_device *
-adreno_coresight_dev_probe(struct kgsl_device *device,
-		struct adreno_coresight *coresight, struct device_node *node)
+int adreno_coresight_init(struct adreno_device *adreno_dev)
 {
-	struct platform_device *pdev = of_find_device_by_node(node);
-	struct coresight_desc desc;
-	u32 atid;
-
-	if (!pdev)
-		return ERR_PTR(-ENODEV);
-
-	if (of_property_read_u32(node, "coresight-atid", &atid))
-		return ERR_PTR(-ENODEV);
-
-	desc.pdata = coresight_get_platform_data(&pdev->dev);
-	platform_device_put(pdev);
-
-	if (IS_ERR(desc.pdata))
-		return ERR_CAST(desc.pdata);
-
-	desc.type = CORESIGHT_DEV_TYPE_SOURCE;
-	desc.subtype.source_subtype = CORESIGHT_DEV_SUBTYPE_SOURCE_SOFTWARE;
-	desc.ops = &adreno_coresight_ops;
-	desc.dev = &device->pdev->dev;
-	desc.groups = coresight->groups;
-
-	coresight->atid = atid;
-
-	return coresight_register(&desc);
-}
-
-void adreno_coresight_init(struct adreno_device *adreno_dev)
-{
-	const struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
+	int ret = 0;
+	struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+	struct coresight_platform_data *pdata = NULL;
+	struct coresight_desc desc;
 	int i = 0;
 	struct device_node *node, *child;
 
 	node = of_find_compatible_node(device->pdev->dev.of_node,
 					NULL, "qcom,gpu-coresight");
-	if (!node)
-		return;
 
+	/* halibw */ 
 	for_each_child_of_node(node, child) {
-		adreno_dev->csdev[i] = adreno_coresight_dev_probe(device,
-			gpudev->coresight[i], child);
+		memset(&desc, 0, sizeof(desc));
+		pdata = devm_kzalloc(&device->pdev->dev, sizeof(*pdata), GFP_KERNEL);
 
+		ret = of_get_coresight_platform_data(&device->pdev->dev,
+                                pdata);
+		if (ret)
+			goto err;
+
+		if (gpudev->coresight[i] == NULL) {
+			ret = -ENODEV;
+			goto err;
+		}
+
+		desc.type = CORESIGHT_DEV_TYPE_SOURCE;
+		desc.subtype.source_subtype =
+			CORESIGHT_DEV_SUBTYPE_SOURCE_SOFTWARE;
+		desc.ops = &adreno_coresight_ops;
+		desc.dev = &device->pdev->dev;
+		desc.groups = gpudev->coresight[i]->groups;
+
+		adreno_dev->csdev[i] = coresight_register(&desc);
+		if (IS_ERR(adreno_dev->csdev[i])) {
+			ret = PTR_ERR(adreno_dev->csdev[i]);
+			adreno_dev->csdev[i] = NULL;
+			goto err;
+		}
+		if (of_property_read_u32(child, "coresight-atid",
+			&gpudev->coresight[i]->atid)) {
+			coresight_unregister(adreno_dev->csdev[i]);
+			adreno_dev->csdev[i] = NULL;
+			ret = -EINVAL;
+			goto err;
+		}
 		i++;
 	}
 
+err:
+	if (ret)
+		of_node_put(child);
+
 	of_node_put(node);
+	return ret;
 }

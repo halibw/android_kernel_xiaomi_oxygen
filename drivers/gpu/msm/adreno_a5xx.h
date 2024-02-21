@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: GPL-2.0 */
 /*
  * Copyright (c) 2015-2017,2019-2020 The Linux Foundation. All rights reserved.
  */
@@ -36,9 +36,41 @@ struct adreno_a5xx_core {
 	const struct adreno_reglist *vbif;
 	/** @vbif_count: Number of registers in @vbif */
 	u32 vbif_count;
-	/** @highest_bank_bit: The bit of the highest DDR bank */
-	u32 highest_bank_bit;
 };
+
+#define A5XX_IRQ_FLAGS \
+	{ BIT(A5XX_INT_RBBM_GPU_IDLE), "RBBM_GPU_IDLE" }, \
+	{ BIT(A5XX_INT_RBBM_AHB_ERROR), "RBBM_AHB_ERR" }, \
+	{ BIT(A5XX_INT_RBBM_TRANSFER_TIMEOUT), "RBBM_TRANSFER_TIMEOUT" }, \
+	{ BIT(A5XX_INT_RBBM_ME_MS_TIMEOUT), "RBBM_ME_MS_TIMEOUT" }, \
+	{ BIT(A5XX_INT_RBBM_PFP_MS_TIMEOUT), "RBBM_PFP_MS_TIMEOUT" }, \
+	{ BIT(A5XX_INT_RBBM_ETS_MS_TIMEOUT), "RBBM_ETS_MS_TIMEOUT" }, \
+	{ BIT(A5XX_INT_RBBM_ATB_ASYNC_OVERFLOW), "RBBM_ATB_ASYNC_OVERFLOW" }, \
+	{ BIT(A5XX_INT_RBBM_GPC_ERROR), "RBBM_GPC_ERR" }, \
+	{ BIT(A5XX_INT_CP_SW), "CP_SW" }, \
+	{ BIT(A5XX_INT_CP_HW_ERROR), "CP_OPCODE_ERROR" }, \
+	{ BIT(A5XX_INT_CP_CCU_FLUSH_DEPTH_TS), "CP_CCU_FLUSH_DEPTH_TS" }, \
+	{ BIT(A5XX_INT_CP_CCU_FLUSH_COLOR_TS), "CP_CCU_FLUSH_COLOR_TS" }, \
+	{ BIT(A5XX_INT_CP_CCU_RESOLVE_TS), "CP_CCU_RESOLVE_TS" }, \
+	{ BIT(A5XX_INT_CP_IB2), "CP_IB2_INT" }, \
+	{ BIT(A5XX_INT_CP_IB1), "CP_IB1_INT" }, \
+	{ BIT(A5XX_INT_CP_RB), "CP_RB_INT" }, \
+	{ BIT(A5XX_INT_CP_UNUSED_1), "CP_UNUSED_1" }, \
+	{ BIT(A5XX_INT_CP_RB_DONE_TS), "CP_RB_DONE_TS" }, \
+	{ BIT(A5XX_INT_CP_WT_DONE_TS), "CP_WT_DONE_TS" }, \
+	{ BIT(A5XX_INT_UNKNOWN_1), "UNKNOWN_1" }, \
+	{ BIT(A5XX_INT_CP_CACHE_FLUSH_TS), "CP_CACHE_FLUSH_TS" }, \
+	{ BIT(A5XX_INT_UNUSED_2), "UNUSED_2" }, \
+	{ BIT(A5XX_INT_RBBM_ATB_BUS_OVERFLOW), "RBBM_ATB_BUS_OVERFLOW" }, \
+	{ BIT(A5XX_INT_MISC_HANG_DETECT), "MISC_HANG_DETECT" }, \
+	{ BIT(A5XX_INT_UCHE_OOB_ACCESS), "UCHE_OOB_ACCESS" }, \
+	{ BIT(A5XX_INT_UCHE_TRAP_INTR), "UCHE_TRAP_INTR" }, \
+	{ BIT(A5XX_INT_DEBBUS_INTR_0), "DEBBUS_INTR_0" }, \
+	{ BIT(A5XX_INT_DEBBUS_INTR_1), "DEBBUS_INTR_1" }, \
+	{ BIT(A5XX_INT_GPMU_VOLTAGE_DROOP), "GPMU_VOLTAGE_DROOP" }, \
+	{ BIT(A5XX_INT_GPMU_FIRMWARE), "GPMU_FIRMWARE" }, \
+	{ BIT(A5XX_INT_ISDB_CPU_IRQ), "ISDB_CPU_IRQ" }, \
+	{ BIT(A5XX_INT_ISDB_UNDER_DEBUG), "ISDB_UNDER_DEBUG" }
 
 #define A5XX_CP_CTXRECORD_MAGIC_REF     0x27C4BAFCUL
 /* Size of each CP preemption record */
@@ -205,6 +237,12 @@ void a5xx_hwcg_set(struct adreno_device *adreno_dev, bool on);
 #define LM_DEFAULT_LIMIT		6000
 #define A530_DEFAULT_LEAKAGE		0x004E001A
 
+static inline bool lm_on(struct adreno_device *adreno_dev)
+{
+	return ADRENO_FEATURE(adreno_dev, ADRENO_LM) &&
+		test_bit(ADRENO_LM_CTRL, &adreno_dev->pwrctrl_flag);
+}
+
 /**
  * to_a5xx_core - return the a5xx specific GPU core struct
  * @adreno_dev: An Adreno GPU device handle
@@ -225,6 +263,7 @@ void a5xx_preemption_trigger(struct adreno_device *adreno_dev);
 void a5xx_preemption_schedule(struct adreno_device *adreno_dev);
 void a5xx_preemption_start(struct adreno_device *adreno_dev);
 int a5xx_preemption_init(struct adreno_device *adreno_dev);
+void a5xx_preemption_close(struct adreno_device *adreno_dev);
 int a5xx_preemption_yield_enable(unsigned int *cmds);
 
 unsigned int a5xx_preemption_post_ibsubmit(struct adreno_device *adreno_dev,
@@ -236,9 +275,5 @@ unsigned int a5xx_preemption_pre_ibsubmit(
 
 
 void a5xx_preempt_callback(struct adreno_device *adreno_dev, int bit);
-
-u64 a5xx_read_alwayson(struct adreno_device *adreno_dev);
-
-extern const struct adreno_perfcounters adreno_a5xx_perfcounters;
 
 #endif

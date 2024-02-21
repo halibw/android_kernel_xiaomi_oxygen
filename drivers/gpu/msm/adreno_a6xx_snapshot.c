@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2017-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2017-2020, The Linux Foundation. All rights reserved.
  */
-
-#include <linux/iopoll.h>
 
 #include "adreno.h"
 #include "adreno_a6xx.h"
@@ -13,6 +11,9 @@
 #define A6XX_NUM_AXI_ARB_BLOCKS 2
 #define A6XX_NUM_XIN_AXI_BLOCKS 5
 #define A6XX_NUM_XIN_CORE_BLOCKS 4
+
+/* Snapshot section size of each CP preemption record for A6XX  */
+#define A6XX_SNAPSHOT_CP_CTXRECORD_SIZE_IN_BYTES (64 * 1024)
 
 static const unsigned int a6xx_gras_cluster[] = {
 	0x8000, 0x8006, 0x8010, 0x8092, 0x8094, 0x809D, 0x80A0, 0x80A6,
@@ -41,12 +42,76 @@ static const unsigned int a6xx_fe_cluster[] = {
 	0xA00E, 0xA0EF, 0xA0F8, 0xA0F8,
 };
 
-static const unsigned int a660_fe_cluster[] = {
-	0x9807, 0x9807,
-};
-
 static const unsigned int a6xx_pc_vs_cluster[] = {
 	0x9100, 0x9108, 0x9300, 0x9306, 0x9980, 0x9981, 0x9B00, 0x9B07,
+};
+
+static const unsigned int a630_rscc_snapshot_registers[] = {
+	0x23400, 0x23434, 0x23436, 0x23436, 0x23480, 0x23484, 0x23489, 0x2348C,
+	0x23491, 0x23494, 0x23499, 0x2349C, 0x234A1, 0x234A4, 0x234A9, 0x234AC,
+	0x23500, 0x23502, 0x23504, 0x23507, 0x23514, 0x23519, 0x23524, 0x2352B,
+	0x23580, 0x23597, 0x23740, 0x23741, 0x23744, 0x23747, 0x2374C, 0x23787,
+	0x237EC, 0x237EF, 0x237F4, 0x2382F, 0x23894, 0x23897, 0x2389C, 0x238D7,
+	0x2393C, 0x2393F, 0x23944, 0x2397F,
+};
+
+static const unsigned int a6xx_rscc_snapshot_registers[] = {
+	0x23400, 0x23434, 0x23436, 0x23436, 0x23440, 0x23440, 0x23480, 0x23484,
+	0x23489, 0x2348C, 0x23491, 0x23494, 0x23499, 0x2349C, 0x234A1, 0x234A4,
+	0x234A9, 0x234AC, 0x23500, 0x23502, 0x23504, 0x23507, 0x23514, 0x23519,
+	0x23524, 0x2352B, 0x23580, 0x23597, 0x23740, 0x23741, 0x23744, 0x23747,
+	0x2374C, 0x23787, 0x237EC, 0x237EF, 0x237F4, 0x2382F, 0x23894, 0x23897,
+	0x2389C, 0x238D7, 0x2393C, 0x2393F, 0x23944, 0x2397F,
+};
+
+static const unsigned int a650_rscc_registers[] = {
+	0x38000, 0x38034, 0x38036, 0x38036, 0x38040, 0x38042, 0x38080, 0x38084,
+	0x38089, 0x3808C, 0x38091, 0x38094, 0x38099, 0x3809C, 0x380A1, 0x380A4,
+	0x380A9, 0x380AC, 0x38100, 0x38102, 0x38104, 0x38107, 0x38114, 0x38119,
+	0x38124, 0x3812E, 0x38180, 0x38197, 0x38340, 0x38341, 0x38344, 0x38347,
+	0x3834C, 0x3834F, 0x38351, 0x38354, 0x38356, 0x38359, 0x3835B, 0x3835E,
+	0x38360, 0x38363, 0x38365, 0x38368, 0x3836A, 0x3836D, 0x3836F, 0x38372,
+	0x383EC, 0x383EF, 0x383F4, 0x383F7, 0x383F9, 0x383FC, 0x383FE, 0x38401,
+	0x38403, 0x38406, 0x38408, 0x3840B, 0x3840D, 0x38410, 0x38412, 0x38415,
+	0x38417, 0x3841A, 0x38494, 0x38497, 0x3849C, 0x3849F, 0x384A1, 0x384A4,
+	0x384A6, 0x384A9, 0x384AB, 0x384AE, 0x384B0, 0x384B3, 0x384B5, 0x384B8,
+	0x384BA, 0x384BD, 0x384BF, 0x384C2, 0x3853C, 0x3853F, 0x38544, 0x38547,
+	0x38549, 0x3854C, 0x3854E, 0x38551, 0x38553, 0x38556, 0x38558, 0x3855B,
+	0x3855D, 0x38560, 0x38562, 0x38565, 0x38567, 0x3856A, 0x385E4, 0x385E7,
+	0x385EC, 0x385EF, 0x385F1, 0x385F4, 0x385F6, 0x385F9, 0x385FB, 0x385FE,
+	0x38600, 0x38603, 0x38605, 0x38608, 0x3860A, 0x3860D, 0x3860F, 0x38612,
+	0x3868C, 0x3868F, 0x38694, 0x38697, 0x38699, 0x3869C, 0x3869E, 0x386A1,
+	0x386A3, 0x386A6, 0x386A8, 0x386AB, 0x386AD, 0x386B0, 0x386B2, 0x386B5,
+	0x386B7, 0x386BA, 0x38734, 0x38737, 0x3873C, 0x3873F, 0x38741, 0x38744,
+	0x38746, 0x38749, 0x3874B, 0x3874E, 0x38750, 0x38753, 0x38755, 0x38758,
+	0x3875A, 0x3875D, 0x3875F, 0x38762, 0x387DC, 0x387DF, 0x387E4, 0x387E7,
+	0x387E9, 0x387EC, 0x387EE, 0x387F1, 0x387F3, 0x387F6, 0x387F8, 0x387FB,
+	0x387FD, 0x38800, 0x38802, 0x38805, 0x38807, 0x3880A, 0x38884, 0x38887,
+	0x3888C, 0x3888F, 0x38891, 0x38894, 0x38896, 0x38899, 0x3889B, 0x3889E,
+	0x388A0, 0x388A3, 0x388A5, 0x388A8, 0x388AA, 0x388AD, 0x388AF, 0x388B2,
+	0x3892C, 0x3892F, 0x38934, 0x38937, 0x38939, 0x3893C, 0x3893E, 0x38941,
+	0x38943, 0x38946, 0x38948, 0x3894B, 0x3894D, 0x38950, 0x38952, 0x38955,
+	0x38957, 0x3895A, 0x38B50, 0x38B51, 0x38B53, 0x38B55, 0x38B5A, 0x38B5A,
+	0x38B5F, 0x38B5F, 0x38B64, 0x38B64, 0x38B69, 0x38B69, 0x38B6E, 0x38B6E,
+	0x38B73, 0x38B73, 0x38BF8, 0x38BF8, 0x38BFD, 0x38BFD, 0x38C02, 0x38C02,
+	0x38C07, 0x38C07, 0x38C0C, 0x38C0C, 0x38C11, 0x38C11, 0x38C16, 0x38C16,
+	0x38C1B, 0x38C1B, 0x38CA0, 0x38CA0, 0x38CA5, 0x38CA5, 0x38CAA, 0x38CAA,
+	0x38CAF, 0x38CAF, 0x38CB4, 0x38CB4, 0x38CB9, 0x38CB9, 0x38CBE, 0x38CBE,
+	0x38CC3, 0x38CC3, 0x38D48, 0x38D48, 0x38D4D, 0x38D4D, 0x38D52, 0x38D52,
+	0x38D57, 0x38D57, 0x38D5C, 0x38D5C, 0x38D61, 0x38D61, 0x38D66, 0x38D66,
+	0x38D6B, 0x38D6B, 0x38DF0, 0x38DF0, 0x38DF5, 0x38DF5, 0x38DFA, 0x38DFA,
+	0x38DFF, 0x38DFF, 0x38E04, 0x38E04, 0x38E09, 0x38E09, 0x38E0E, 0x38E0E,
+	0x38E13, 0x38E13, 0x38E98, 0x38E98, 0x38E9D, 0x38E9D, 0x38EA2, 0x38EA2,
+	0x38EA7, 0x38EA7, 0x38EAC, 0x38EAC, 0x38EB1, 0x38EB1, 0x38EB6, 0x38EB6,
+	0x38EBB, 0x38EBB, 0x38F40, 0x38F40, 0x38F45, 0x38F45, 0x38F4A, 0x38F4A,
+	0x38F4F, 0x38F4F, 0x38F54, 0x38F54, 0x38F59, 0x38F59, 0x38F5E, 0x38F5E,
+	0x38F63, 0x38F63, 0x38FE8, 0x38FE8, 0x38FED, 0x38FED, 0x38FF2, 0x38FF2,
+	0x38FF7, 0x38FF7, 0x38FFC, 0x38FFC, 0x39001, 0x39001, 0x39006, 0x39006,
+	0x3900B, 0x3900B, 0x39090, 0x39090, 0x39095, 0x39095, 0x3909A, 0x3909A,
+	0x3909F, 0x3909F, 0x390A4, 0x390A4, 0x390A9, 0x390A9, 0x390AE, 0x390AE,
+	0x390B3, 0x390B3, 0x39138, 0x39138, 0x3913D, 0x3913D, 0x39142, 0x39142,
+	0x39147, 0x39147, 0x3914C, 0x3914C, 0x39151, 0x39151, 0x39156, 0x39156,
+	0x3915B, 0x3915B,
 };
 
 static const unsigned int a650_isense_registers[] = {
@@ -95,8 +160,6 @@ static struct a6xx_cluster_registers {
 		NULL },
 	{ CP_CLUSTER_PC_VS, a6xx_pc_vs_cluster,
 		ARRAY_SIZE(a6xx_pc_vs_cluster)/2, NULL },
-	{ CP_CLUSTER_FE, a660_fe_cluster, ARRAY_SIZE(a660_fe_cluster)/2,
-		NULL },
 };
 
 struct a6xx_cluster_regs_info {
@@ -117,6 +180,10 @@ static const unsigned int a6xx_hlsq_duplicate_cluster[] = {
 	0xBB10, 0xBB11, 0xBB20, 0xBB29,
 };
 
+static const unsigned int a6xx_hlsq_2d_duplicate_cluster[] = {
+	0xBD80, 0xBD80,
+};
+
 static const unsigned int a6xx_sp_duplicate_cluster[] = {
 	0xAB00, 0xAB00, 0xAB04, 0xAB05, 0xAB10, 0xAB1B, 0xAB20, 0xAB20,
 };
@@ -128,6 +195,10 @@ static const unsigned int a6xx_tp_duplicate_cluster[] = {
 static const unsigned int a6xx_sp_ps_hlsq_cluster[] = {
 	0xB980, 0xB980, 0xB982, 0xB987, 0xB990, 0xB99B, 0xB9A0, 0xB9A2,
 	0xB9C0, 0xB9C9,
+};
+
+static const unsigned int a6xx_sp_ps_hlsq_2d_cluster[] = {
+	0xBD80, 0xBD80,
 };
 
 static const unsigned int a6xx_sp_ps_sp_cluster[] = {
@@ -162,12 +233,16 @@ static struct a6xx_cluster_dbgahb_registers {
 		ARRAY_SIZE(a6xx_sp_vs_sp_cluster) / 2 },
 	{ CP_CLUSTER_SP_VS, 0x0002E000, 0x41, a6xx_hlsq_duplicate_cluster,
 		ARRAY_SIZE(a6xx_hlsq_duplicate_cluster) / 2 },
+	{ CP_CLUSTER_SP_VS, 0x0002F000, 0x45, a6xx_hlsq_2d_duplicate_cluster,
+		ARRAY_SIZE(a6xx_hlsq_2d_duplicate_cluster) / 2 },
 	{ CP_CLUSTER_SP_VS, 0x0002A000, 0x21, a6xx_sp_duplicate_cluster,
 		ARRAY_SIZE(a6xx_sp_duplicate_cluster) / 2 },
 	{ CP_CLUSTER_SP_VS, 0x0002C000, 0x1, a6xx_tp_duplicate_cluster,
 		ARRAY_SIZE(a6xx_tp_duplicate_cluster) / 2 },
 	{ CP_CLUSTER_SP_PS, 0x0002E000, 0x42, a6xx_sp_ps_hlsq_cluster,
 		ARRAY_SIZE(a6xx_sp_ps_hlsq_cluster) / 2 },
+	{ CP_CLUSTER_SP_PS, 0x0002F000, 0x46, a6xx_sp_ps_hlsq_2d_cluster,
+		ARRAY_SIZE(a6xx_sp_ps_hlsq_2d_cluster) / 2 },
 	{ CP_CLUSTER_SP_PS, 0x0002A000, 0x22, a6xx_sp_ps_sp_cluster,
 		ARRAY_SIZE(a6xx_sp_ps_sp_cluster) / 2 },
 	{ CP_CLUSTER_SP_PS, 0x0002B000, 0x26, a6xx_sp_ps_sp_2d_cluster,
@@ -254,11 +329,6 @@ a6xx_vbif_snapshot_registers[] = {
 				ARRAY_SIZE(a6xx_vbif_ver_20xxxxxx_registers)/2},
 };
 
-static const unsigned int a6xx_cx_misc_registers[] = {
-	/* CX_MISC */
-	0, 0, 10, 14, 20, 24, 0x30, 0x49,
-};
-
 /*
  * Set of registers to dump for A6XX on snapshot.
  * Registers in pairs - first value is the start offset, second
@@ -276,11 +346,11 @@ static const unsigned int a6xx_registers[] = {
 	/* CP */
 	0x0800, 0x0803, 0x0806, 0x0808, 0x0810, 0x0813, 0x0820, 0x0821,
 	0x0823, 0x0824, 0x0826, 0x0827, 0x0830, 0x0833, 0x0840, 0x0845,
-	0x084F, 0x086F, 0x0880, 0x088A, 0x08A0, 0x08AB, 0x08C0, 0x08C4,
-	0x08D0, 0x08DD, 0x08F0, 0x08F3, 0x0900, 0x0903, 0x0908, 0x0911,
-	0x0928, 0x093E, 0x0942, 0x094D, 0x0980, 0x0984, 0x098D, 0x0996,
-	0x0998, 0x099E, 0x09A0, 0x09A6, 0x09A8, 0x09AE, 0x09B0, 0x09B1,
-	0x09C2, 0x09C8, 0x0A00, 0x0A03,
+	0x084F, 0x088A, 0x08A0, 0x08AB, 0x08C0, 0x08C4, 0x08D0, 0x08DD,
+	0x08F0, 0x08F3, 0x0900, 0x0903, 0x0908, 0x0911, 0x0928, 0x093E,
+	0x0942, 0x094D, 0x0980, 0x0984, 0x098D, 0x0996, 0x0998, 0x099E,
+	0x09A0, 0x09A6, 0x09A8, 0x09AE, 0x09B0, 0x09B4, 0x09C2, 0x09C9,
+	0x0A00, 0x0A04,
 	/* VSC */
 	0x0C00, 0x0C04, 0x0C06, 0x0C06, 0x0C10, 0x0CD9, 0x0E00, 0x0E0E,
 	/* UCHE */
@@ -298,17 +368,6 @@ static const unsigned int a6xx_registers[] = {
 	/* VFD */
 	0xA600, 0xA601, 0xA603, 0xA603, 0xA60A, 0xA60A, 0xA610, 0xA617,
 	0xA630, 0xA630,
-	/* HLSQ */
-	0xD002, 0xD003,
-};
-
-static const unsigned int a660_registers[] = {
-	/* UCHE */
-	0x0E3C, 0x0E3C,
-	/* LPAC RBBM */
-	0x05FC, 0x05FF,
-	/* LPAC CP */
-	0x0B00, 0x0B40, 0x0B80, 0x0B83,
 };
 
 /*
@@ -324,10 +383,8 @@ static const unsigned int a6xx_pre_crashdumper_registers[] = {
 };
 
 static const unsigned int a6xx_gmu_wrapper_registers[] = {
-	/* GMU SPTPRAC */
-	0x1a880, 0x1a881,
 	/* GMU CX */
-	0x1f840, 0x1f840, 0x1f844, 0x1f845, 0x1f887, 0x1f889, 0x1f8d0, 0x1f8d0,
+	0x1f840, 0x1f840, 0x1f844, 0x1f845, 0x1f887, 0x1f889,
 	/* GMU AO*/
 	0x23b0C, 0x23b0E, 0x23b15, 0x23b15,
 };
@@ -347,6 +404,7 @@ enum a6xx_debugbus_id {
 	A6XX_DBGBUS_RAS          = 0xc,
 	A6XX_DBGBUS_VSC          = 0xd,
 	A6XX_DBGBUS_COM          = 0xe,
+	A6XX_DBGBUS_COM_1        = 0xf,
 	A6XX_DBGBUS_LRZ          = 0x10,
 	A6XX_DBGBUS_A2D          = 0x11,
 	A6XX_DBGBUS_CCUFCHE      = 0x12,
@@ -458,6 +516,11 @@ static const struct adreno_debugbus_block a650_dbgc_debugbus_blocks[] = {
 	{ A6XX_DBGBUS_SPTP_5, 0x100, },
 };
 
+static const struct adreno_debugbus_block a702_dbgc_debugbus_blocks[] = {
+	{ A6XX_DBGBUS_COM_1, 0x100, },
+	{ A6XX_DBGBUS_SPTP_0, 0x100, },
+};
+
 #define A6XX_NUM_SHADER_BANKS 3
 #define A6XX_SHADER_STATETYPE_SHIFT 8
 
@@ -504,10 +567,7 @@ enum a6xx_shader_obj {
 	A6XX_HLSQ_DATAPATH_META         = 0x60,
 	A6XX_HLSQ_FRONTEND_META         = 0x61,
 	A6XX_HLSQ_INDIRECT_META         = 0x62,
-	A6XX_HLSQ_BACKEND_META          = 0x63,
-	A6XX_SP_LB_6_DATA               = 0x70,
-	A6XX_SP_LB_7_DATA               = 0x71,
-	A6XX_HLSQ_INST_RAM_1            = 0x73,
+	A6XX_HLSQ_BACKEND_META          = 0x63
 };
 
 struct a6xx_shader_block {
@@ -523,6 +583,51 @@ struct a6xx_shader_block_info {
 };
 
 static struct a6xx_shader_block a6xx_shader_blocks[] = {
+	{A6XX_TP0_TMO_DATA,               0x200},
+	{A6XX_TP0_SMO_DATA,               0x80,},
+	{A6XX_TP0_MIPMAP_BASE_DATA,       0x3C0},
+	{A6XX_TP1_TMO_DATA,               0x200},
+	{A6XX_TP1_SMO_DATA,               0x80,},
+	{A6XX_TP1_MIPMAP_BASE_DATA,       0x3C0},
+	{A6XX_SP_INST_DATA,               0x800},
+	{A6XX_SP_LB_0_DATA,               0x800},
+	{A6XX_SP_LB_1_DATA,               0x800},
+	{A6XX_SP_LB_2_DATA,               0x800},
+	{A6XX_SP_LB_3_DATA,               0x800},
+	{A6XX_SP_LB_4_DATA,               0x800},
+	{A6XX_SP_LB_5_DATA,               0x200},
+	{A6XX_SP_CB_BINDLESS_DATA,        0x800},
+	{A6XX_SP_CB_LEGACY_DATA,          0x280,},
+	{A6XX_SP_UAV_DATA,                0x80,},
+	{A6XX_SP_INST_TAG,                0x80,},
+	{A6XX_SP_CB_BINDLESS_TAG,         0x80,},
+	{A6XX_SP_TMO_UMO_TAG,             0x80,},
+	{A6XX_SP_SMO_TAG,                 0x80},
+	{A6XX_SP_STATE_DATA,              0x3F},
+	{A6XX_HLSQ_CHUNK_CVS_RAM,         0x1C0},
+	{A6XX_HLSQ_CHUNK_CPS_RAM,         0x280},
+	{A6XX_HLSQ_CHUNK_CVS_RAM_TAG,     0x40,},
+	{A6XX_HLSQ_CHUNK_CPS_RAM_TAG,     0x40,},
+	{A6XX_HLSQ_ICB_CVS_CB_BASE_TAG,   0x4,},
+	{A6XX_HLSQ_ICB_CPS_CB_BASE_TAG,   0x4,},
+	{A6XX_HLSQ_CVS_MISC_RAM,          0x1C0},
+	{A6XX_HLSQ_CPS_MISC_RAM,          0x580},
+	{A6XX_HLSQ_INST_RAM,              0x800},
+	{A6XX_HLSQ_GFX_CVS_CONST_RAM,     0x800},
+	{A6XX_HLSQ_GFX_CPS_CONST_RAM,     0x800},
+	{A6XX_HLSQ_CVS_MISC_RAM_TAG,      0x8,},
+	{A6XX_HLSQ_CPS_MISC_RAM_TAG,      0x4,},
+	{A6XX_HLSQ_INST_RAM_TAG,          0x80,},
+	{A6XX_HLSQ_GFX_CVS_CONST_RAM_TAG, 0xC,},
+	{A6XX_HLSQ_GFX_CPS_CONST_RAM_TAG, 0x10},
+	{A6XX_HLSQ_PWR_REST_RAM,          0x28},
+	{A6XX_HLSQ_PWR_REST_TAG,          0x14},
+	{A6XX_HLSQ_DATAPATH_META,         0x40,},
+	{A6XX_HLSQ_FRONTEND_META,         0x40},
+	{A6XX_HLSQ_INDIRECT_META,         0x40,}
+};
+
+static struct a6xx_shader_block a615_shader_blocks[] = {
 	{A6XX_TP0_TMO_DATA,               0x200},
 	{A6XX_TP0_SMO_DATA,               0x80,},
 	{A6XX_TP0_MIPMAP_BASE_DATA,       0x3C0},
@@ -562,14 +667,11 @@ static struct a6xx_shader_block a6xx_shader_blocks[] = {
 	{A6XX_HLSQ_PWR_REST_TAG,          0x14},
 	{A6XX_HLSQ_DATAPATH_META,         0x40,},
 	{A6XX_HLSQ_FRONTEND_META,         0x40},
-	{A6XX_HLSQ_INDIRECT_META,         0x40,},
-	{A6XX_SP_LB_6_DATA,               0x200},
-	{A6XX_SP_LB_7_DATA,               0x200},
-	{A6XX_HLSQ_INST_RAM_1,            0x200},
+	{A6XX_HLSQ_INDIRECT_META,         0x40,}
 };
 
-static struct kgsl_memdesc *a6xx_capturescript;
-static struct kgsl_memdesc *a6xx_crashdump_registers;
+static struct kgsl_memdesc a6xx_capturescript;
+static struct kgsl_memdesc a6xx_crashdump_registers;
 static bool crash_dump_valid;
 static u32 *a6xx_cd_reg_end;
 
@@ -580,7 +682,6 @@ static struct reg_list {
 	uint64_t offset;
 } a6xx_reg_list[] = {
 	{ a6xx_registers, ARRAY_SIZE(a6xx_registers) / 2, NULL },
-	{ a660_registers, ARRAY_SIZE(a660_registers) / 2, NULL },
 	{ a6xx_rb_rac_registers, ARRAY_SIZE(a6xx_rb_rac_registers) / 2,
 		&_a6xx_rb_rac_aperture },
 	{ a6xx_rb_rbp_registers, ARRAY_SIZE(a6xx_rb_rbp_registers) / 2,
@@ -624,7 +725,7 @@ static size_t a6xx_snapshot_registers(struct kgsl_device *device, u8 *buf,
 		return 0;
 	}
 
-	src = a6xx_crashdump_registers->hostptr + regs->offset;
+	src = (unsigned int *)(a6xx_crashdump_registers.hostptr + regs->offset);
 	remain -= sizeof(*header);
 
 	for (j = 0; j < regs->count; j++) {
@@ -727,7 +828,7 @@ static size_t a6xx_snapshot_shader_memory(struct kgsl_device *device,
 	header->index = info->bank;
 	header->size = block->sz;
 
-	memcpy(data, a6xx_crashdump_registers->hostptr + info->offset,
+	memcpy(data, a6xx_crashdump_registers.hostptr + info->offset,
 		block->sz * sizeof(unsigned int));
 
 	return SHADER_SECTION_SZ(block->sz);
@@ -754,22 +855,6 @@ static void a6xx_snapshot_shader(struct kgsl_device *device,
 	}
 }
 
-static void a650_snapshot_mempool(struct kgsl_device *device,
-				struct kgsl_snapshot *snapshot)
-{
-	u32 val;
-
-	/* set CP_CHICKEN_DBG[StabilizeMVC] to stabilize it while dumping */
-	kgsl_regread(device, A6XX_CP_CHICKEN_DBG, &val);
-	kgsl_regwrite(device, A6XX_CP_CHICKEN_DBG, val | BIT(2));
-
-	kgsl_snapshot_indexed_registers(device, snapshot,
-		A6XX_CP_MEM_POOL_DBG_ADDR, A6XX_CP_MEM_POOL_DBG_DATA,
-		0, 0x2100);
-
-	kgsl_regwrite(device, A6XX_CP_CHICKEN_DBG, val);
-}
-
 static void a6xx_snapshot_mempool(struct kgsl_device *device,
 				struct kgsl_snapshot *snapshot)
 {
@@ -782,7 +867,7 @@ static void a6xx_snapshot_mempool(struct kgsl_device *device,
 
 	kgsl_snapshot_indexed_registers(device, snapshot,
 		A6XX_CP_MEM_POOL_DBG_ADDR, A6XX_CP_MEM_POOL_DBG_DATA,
-		0, 0x2100);
+		0, 0x2060);
 
 	/*
 	 * Data at offset 0x2000 in the mempool section is the mempool size.
@@ -900,8 +985,8 @@ static size_t a6xx_snapshot_cluster_dbgahb(struct kgsl_device *device, u8 *buf,
 	header->ctxt_id = info->ctxt_id;
 	header->cluster_id = cluster->id;
 
-	src = a6xx_crashdump_registers->hostptr +
-		(header->ctxt_id ? cluster->offset1 : cluster->offset0);
+	src = (unsigned int *)(a6xx_crashdump_registers.hostptr +
+		(header->ctxt_id ? cluster->offset1 : cluster->offset0));
 
 	for (i = 0; i < cluster->num_sets; i++) {
 		unsigned int start;
@@ -999,7 +1084,7 @@ static size_t a6xx_snapshot_non_ctx_dbgahb(struct kgsl_device *device, u8 *buf,
 
 	remain -= sizeof(*header);
 
-	src = a6xx_crashdump_registers->hostptr + regs->offset;
+	src = (unsigned int *)(a6xx_crashdump_registers.hostptr + regs->offset);
 
 	for (i = 0; i < regs->num_sets; i++) {
 		unsigned int start;
@@ -1140,8 +1225,8 @@ static size_t a6xx_snapshot_mvc(struct kgsl_device *device, u8 *buf,
 	header->ctxt_id = info->ctxt_id;
 	header->cluster_id = cluster->id;
 
-	src = a6xx_crashdump_registers->hostptr +
-		(header->ctxt_id ? cluster->offset1 : cluster->offset0);
+	src = (unsigned int *)(a6xx_crashdump_registers.hostptr +
+		(header->ctxt_id ? cluster->offset1 : cluster->offset0));
 
 	for (i = 0; i < cluster->num_sets; i++) {
 		start = cluster->regs[2 * i];
@@ -1174,11 +1259,6 @@ static void a6xx_snapshot_mvc_regs(struct kgsl_device *device,
 
 	for (i = 0; i < ARRAY_SIZE(a6xx_clusters); i++) {
 		struct a6xx_cluster_registers *cluster = &a6xx_clusters[i];
-
-		/* Skip registers that dont exists on targets other than A660 */
-		if (!adreno_is_a660(ADRENO_DEVICE(device)) &&
-				(cluster->regs == a660_fe_cluster))
-			continue;
 
 		info.cluster = cluster;
 		for (j = 0; j < A6XX_NUM_CTXTS; j++) {
@@ -1498,6 +1578,15 @@ static void a6xx_snapshot_debugbus(struct adreno_device *adreno_dev,
 		}
 	}
 
+	if (adreno_is_a702(adreno_dev)) {
+		for (i = 0; i < ARRAY_SIZE(a702_dbgc_debugbus_blocks); i++) {
+			kgsl_snapshot_add_section(device,
+				KGSL_SNAPSHOT_SECTION_DEBUGBUS,
+				snapshot, a6xx_snapshot_dbgc_debugbus_block,
+				(void *) &a702_dbgc_debugbus_blocks[i]);
+		}
+	}
+
 	/*
 	 * GBIF has same debugbus as of other GPU blocks hence fall back to
 	 * default path if GPU uses GBIF.
@@ -1562,20 +1651,23 @@ static size_t a6xx_snapshot_sqe(struct kgsl_device *device, u8 *buf,
 
 static void _a6xx_do_crashdump(struct kgsl_device *device)
 {
-	u32 val = 0;
+	unsigned int reg = 0;
+	unsigned int val;
 	ktime_t timeout;
 
 	crash_dump_valid = false;
 
 	if (!device->snapshot_crashdumper)
 		return;
-
-	if (IS_ERR_OR_NULL(a6xx_capturescript) ||
-		IS_ERR_OR_NULL(a6xx_crashdump_registers))
+	if (a6xx_capturescript.gpuaddr == 0 ||
+		a6xx_crashdump_registers.gpuaddr == 0)
+		return;
+	if (!test_bit(KGSL_MMU_STARTED, &device->mmu.flags))
 		return;
 
 	/* IF the SMMU is stalled we cannot do a crash dump */
-	if (a6xx_is_smmu_stalled(device))
+	kgsl_regread(device, A6XX_RBBM_STATUS3, &val);
+	if (val & BIT(24))
 		return;
 
 	/* Turn on APRIV for legacy targets so we can access the buffers */
@@ -1583,15 +1675,14 @@ static void _a6xx_do_crashdump(struct kgsl_device *device)
 		kgsl_regwrite(device, A6XX_CP_MISC_CNTL, 1);
 
 	kgsl_regwrite(device, A6XX_CP_CRASH_SCRIPT_BASE_LO,
-			lower_32_bits(a6xx_capturescript->gpuaddr));
+			lower_32_bits(a6xx_capturescript.gpuaddr));
 	kgsl_regwrite(device, A6XX_CP_CRASH_SCRIPT_BASE_HI,
-			upper_32_bits(a6xx_capturescript->gpuaddr));
+			upper_32_bits(a6xx_capturescript.gpuaddr));
 	kgsl_regwrite(device, A6XX_CP_CRASH_DUMP_CNTL, 1);
 
 	timeout = ktime_add_ms(ktime_get(), CP_CRASH_DUMPER_TIMEOUT);
 
-	if (!device->snapshot_atomic)
-		might_sleep();
+	might_sleep();
 
 	for (;;) {
 		/* make sure we're reading the latest value */
@@ -1603,25 +1694,66 @@ static void _a6xx_do_crashdump(struct kgsl_device *device)
 			break;
 
 		/* Wait 1msec to avoid unnecessary looping */
-		if (!device->snapshot_atomic)
-			usleep_range(100, 1000);
+		usleep_range(100, 1000);
 	}
 
-	kgsl_regread(device, A6XX_CP_CRASH_DUMP_STATUS, &val);
+	kgsl_regread(device, A6XX_CP_CRASH_DUMP_STATUS, &reg);
 
 	if (!ADRENO_FEATURE(ADRENO_DEVICE(device), ADRENO_APRIV))
 		kgsl_regwrite(device, A6XX_CP_MISC_CNTL, 0);
 
-	if (!(val & 0x2)) {
-		dev_err(device->dev, "Crash dump timed out: 0x%X\n", val);
+	if (!(reg & 0x2)) {
+		dev_err(device->dev, "Crash dump timed out: 0x%X\n", reg);
 		return;
 	}
 
 	crash_dump_valid = true;
 }
 
-static size_t a6xx_snapshot_isense_registers(struct kgsl_device *device,
-		u8 *buf, size_t remain, void *priv)
+size_t a6xx_snapshot_rscc_registers(struct kgsl_device *device, u8 *buf,
+	size_t remain, void *priv)
+{
+	struct kgsl_snapshot_regs *header = (struct kgsl_snapshot_regs *)buf;
+	struct kgsl_snapshot_registers *regs = priv;
+	unsigned int *data = (unsigned int *)(buf + sizeof(*header));
+	int count = 0, j, k;
+	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
+
+	/* Figure out how many registers we are going to dump */
+	for (j = 0; j < regs->count; j++) {
+		int start = regs->regs[j * 2];
+		int end = regs->regs[j * 2 + 1];
+
+		count += (end - start + 1);
+	}
+
+	if (remain < (count * 8) + sizeof(*header)) {
+		SNAPSHOT_ERR_NOMEM(device, "RSCC REGISTERS");
+		return 0;
+	}
+
+	for (j = 0; j < regs->count; j++) {
+		unsigned int start = regs->regs[j * 2];
+		unsigned int end = regs->regs[j * 2 + 1];
+
+		for (k = start; k <= end; k++) {
+			unsigned int val;
+
+			adreno_rscc_regread(adreno_dev,
+				k - (adreno_dev->rscc_base >> 2), &val);
+			*data++ = k;
+			*data++ = val;
+		}
+	}
+
+	header->count = count;
+
+	/* Return the size of the section */
+	return (count * 8) + sizeof(*header);
+}
+
+size_t a6xx_snapshot_isense_registers(struct kgsl_device *device, u8 *buf,
+	size_t remain, void *priv)
 {
 	struct kgsl_snapshot_regs *header = (struct kgsl_snapshot_regs *)buf;
 	struct kgsl_snapshot_registers *regs = priv;
@@ -1663,92 +1795,6 @@ static size_t a6xx_snapshot_isense_registers(struct kgsl_device *device,
 	return (count * 8) + sizeof(*header);
 }
 
-/* Snapshot gmu wrapper registers */
-static size_t a6xx_snapshot_gmu_wrapper_registers(struct kgsl_device *device,
-		u8 *buf, size_t remain, void *priv)
-{
-	struct kgsl_snapshot_regs *header = (struct kgsl_snapshot_regs *)buf;
-	struct kgsl_snapshot_registers *regs = priv;
-	unsigned int *data = (unsigned int *)(buf + sizeof(*header));
-	int count = 0, j, k;
-	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
-
-	/* Figure out how many registers we are going to dump */
-
-	for (j = 0; j < regs->count; j++) {
-		int start = regs->regs[j * 2];
-		int end = regs->regs[j * 2 + 1];
-
-		count += (end - start + 1);
-	}
-
-	if (remain < (count * 8) + sizeof(*header)) {
-		SNAPSHOT_ERR_NOMEM(device, "GMU WRAPPER REGS");
-		return 0;
-	}
-
-	for (j = 0; j < regs->count; j++) {
-		unsigned int start = regs->regs[j * 2];
-		unsigned int end = regs->regs[j * 2 + 1];
-
-		for (k = start; k <= end; k++) {
-			unsigned int val;
-
-			adreno_read_gmu_wrapper(adreno_dev, k, &val);
-			*data++ = k;
-			*data++ = val;
-		}
-	}
-
-	header->count = count;
-
-	/* Return the size of the section */
-	return (count * 8) + sizeof(*header);
-}
-
-/* Snapshot cx misc registers */
-static size_t a6xx_snapshot_cx_misc_registers(
-		struct kgsl_device *device, u8 *buf, size_t remain, void *priv)
-{
-	struct kgsl_snapshot_regs *header = (struct kgsl_snapshot_regs *)buf;
-	struct kgsl_snapshot_registers *regs = priv;
-	unsigned int *data = (unsigned int *)(buf + sizeof(*header));
-	int count = 0, j, k;
-	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
-
-	/* Figure out how many registers we are going to dump */
-	for (j = 0; j < regs->count; j++) {
-		int start = regs->regs[j * 2];
-		int end = regs->regs[j * 2 + 1];
-
-		count += (end - start + 1);
-	}
-
-	if (remain < (count * 8) + sizeof(*header)) {
-		SNAPSHOT_ERR_NOMEM(device, "CX MISC REGS");
-		return 0;
-	}
-
-	for (j = 0; j < regs->count; j++) {
-		unsigned int start = regs->regs[j * 2];
-		unsigned int end = regs->regs[j * 2 + 1];
-
-		for (k = start; k <= end; k++) {
-			unsigned int val;
-
-			adreno_cx_misc_regread(adreno_dev, k, &val);
-			*data++ = k;
-			*data++ = val;
-		}
-	}
-
-	header->count = count;
-
-	/* Return the size of the section */
-	return (count * 8) + sizeof(*header);
-}
-
-
 /* Snapshot the preemption related buffers */
 static size_t snapshot_preemption_record(struct kgsl_device *device,
 	u8 *buf, size_t remain, void *priv)
@@ -1787,12 +1833,13 @@ void a6xx_snapshot(struct adreno_device *adreno_dev,
 		struct kgsl_snapshot *snapshot)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-	const struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
+	struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
 	struct adreno_ringbuffer *rb;
-	bool sptprac_on = true;
-	unsigned int i, roq_size;
-	u32 hi, lo;
-	struct kgsl_snapshot_registers r;
+	bool sptprac_on;
+	unsigned int i, roq_size, ucode_dbg_size, val;
+
+	/* GMU TCM data dumped through AHB */
+	gmu_core_dev_snapshot(device, snapshot);
 
 	/*
 	 * Dump debugbus data here to capture it for both
@@ -1805,53 +1852,38 @@ void a6xx_snapshot(struct adreno_device *adreno_dev,
 
 	/* RSCC registers are on cx */
 	if (adreno_is_a650_family(adreno_dev)) {
+		struct kgsl_snapshot_registers r;
+
+		r.regs = a650_rscc_registers;
+		r.count = ARRAY_SIZE(a650_rscc_registers) / 2;
+
+		kgsl_snapshot_add_section(device, KGSL_SNAPSHOT_SECTION_REGS,
+			snapshot, a6xx_snapshot_rscc_registers, &r);
+
 		r.regs = a650_isense_registers;
 		r.count = ARRAY_SIZE(a650_isense_registers) / 2;
 
 		kgsl_snapshot_add_section(device, KGSL_SNAPSHOT_SECTION_REGS,
 			snapshot, a6xx_snapshot_isense_registers, &r);
-	}
-
-	if (adreno_is_a619_holi(adreno_dev)) {
-		r.regs = a6xx_gmu_wrapper_registers;
-		r.count = ARRAY_SIZE(a6xx_gmu_wrapper_registers) / 2;
-
-		kgsl_snapshot_add_section(device, KGSL_SNAPSHOT_SECTION_REGS,
-			snapshot, a6xx_snapshot_gmu_wrapper_registers, &r);
+	} else if (adreno_is_a615_family(adreno_dev) ||
+			adreno_is_a630(adreno_dev)) {
+		adreno_snapshot_registers(device, snapshot,
+			a630_rscc_snapshot_registers,
+			ARRAY_SIZE(a630_rscc_snapshot_registers) / 2);
+	} else if (adreno_is_a640(adreno_dev) || adreno_is_a680(adreno_dev)) {
+		adreno_snapshot_registers(device, snapshot,
+			a6xx_rscc_snapshot_registers,
+			ARRAY_SIZE(a6xx_rscc_snapshot_registers) / 2);
 	} else if (adreno_is_a610(adreno_dev) || adreno_is_a702(adreno_dev)) {
 		adreno_snapshot_registers(device, snapshot,
-				a6xx_gmu_wrapper_registers,
-				ARRAY_SIZE(a6xx_gmu_wrapper_registers) / 2);
+			a6xx_gmu_wrapper_registers,
+			ARRAY_SIZE(a6xx_gmu_wrapper_registers) / 2);
 	}
 
-	r.regs = a6xx_cx_misc_registers;
-	r.count = ARRAY_SIZE(a6xx_cx_misc_registers) / 2;
-
-	kgsl_snapshot_add_section(device, KGSL_SNAPSHOT_SECTION_REGS,
-		snapshot, a6xx_snapshot_cx_misc_registers, &r);
-
-	if (gpudev->sptprac_is_on)
-		sptprac_on = gpudev->sptprac_is_on(adreno_dev);
+	sptprac_on = gpudev->sptprac_is_on(adreno_dev);
 
 	if (!gmu_core_dev_gx_is_on(device))
 		return;
-
-	kgsl_regread(device, A6XX_CP_IB1_BASE, &lo);
-	kgsl_regread(device, A6XX_CP_IB1_BASE_HI, &hi);
-
-	snapshot->ib1base = (((u64) hi) << 32) | lo;
-
-	kgsl_regread(device, A6XX_CP_IB2_BASE, &lo);
-	kgsl_regread(device, A6XX_CP_IB2_BASE_HI, &hi);
-
-	snapshot->ib2base = (((u64) hi) << 32) | lo;
-
-	kgsl_regread(device, A6XX_CP_IB1_REM_SIZE, &snapshot->ib1size);
-	kgsl_regread(device, A6XX_CP_IB2_REM_SIZE, &snapshot->ib2size);
-
-	/* Assert the isStatic bit before triggering snapshot */
-	if (adreno_is_a660(adreno_dev))
-		kgsl_regwrite(device, A6XX_RBBM_SNAPSHOT_STATUS, 0x1);
 
 	/* Dump the registers which get affected by crash dumper trigger */
 	kgsl_snapshot_add_section(device, KGSL_SNAPSHOT_SECTION_REGS,
@@ -1872,11 +1904,6 @@ void a6xx_snapshot(struct adreno_device *adreno_dev,
 		_a6xx_do_crashdump(device);
 
 	for (i = 0; i < ARRAY_SIZE(a6xx_reg_list); i++) {
-		/* Skip registers that dont exists on targets other than A660 */
-		if (!adreno_is_a660(adreno_dev) &&
-				(a6xx_reg_list[i].regs == a660_registers))
-			continue;
-
 		kgsl_snapshot_add_section(device, KGSL_SNAPSHOT_SECTION_REGS,
 			snapshot, a6xx_snapshot_registers, &a6xx_reg_list[i]);
 	}
@@ -1890,33 +1917,14 @@ void a6xx_snapshot(struct adreno_device *adreno_dev,
 		A6XX_CP_DRAW_STATE_ADDR, A6XX_CP_DRAW_STATE_DATA,
 		0, 0x100);
 
+	ucode_dbg_size = adreno_is_a650_family(adreno_dev)
+			? 0x7000 : 0x6000;
+
 	 /* SQE_UCODE Cache */
 	kgsl_snapshot_indexed_registers(device, snapshot,
 		A6XX_CP_SQE_UCODE_DBG_ADDR, A6XX_CP_SQE_UCODE_DBG_DATA,
-		0, 0x8000);
+		0, ucode_dbg_size);
 
-	/* CP LPAC indexed registers */
-	if (adreno_is_a660(adreno_dev)) {
-		kgsl_snapshot_indexed_registers(device, snapshot,
-			 A6XX_CP_SQE_AC_STAT_ADDR, A6XX_CP_SQE_AC_STAT_DATA,
-				0, 0x33);
-		kgsl_snapshot_indexed_registers(device, snapshot,
-			A6XX_CP_LPAC_DRAW_STATE_ADDR,
-				A6XX_CP_LPAC_DRAW_STATE_DATA, 0, 0x100);
-		kgsl_snapshot_indexed_registers(device, snapshot,
-			A6XX_CP_SQE_AC_UCODE_DBG_ADDR,
-				A6XX_CP_SQE_AC_UCODE_DBG_DATA, 0, 0x8000);
-
-		kgsl_regread(device, A6XX_CP_LPAC_ROQ_THRESHOLDS_2, &roq_size);
-		roq_size = roq_size >> 14;
-		kgsl_snapshot_indexed_registers(device, snapshot,
-			A6XX_CP_LPAC_ROQ_DBG_ADDR,
-				A6XX_CP_LPAC_ROQ_DBG_DATA, 0, roq_size);
-
-		kgsl_snapshot_indexed_registers(device, snapshot,
-			A6XX_CP_LPAC_FIFO_DBG_ADDR, A6XX_CP_LPAC_FIFO_DBG_DATA,
-			0, 0x40);
-	}
 	/*
 	 * CP ROQ dump units is 4dwords. The number of units is stored
 	 * in CP_ROQ_THRESHOLDS_2[31:16]. Read the value and convert to
@@ -1932,10 +1940,7 @@ void a6xx_snapshot(struct adreno_device *adreno_dev,
 		snapshot, a6xx_snapshot_sqe, NULL);
 
 	/* Mempool debug data */
-	if (adreno_is_a650_family(adreno_dev))
-		a650_snapshot_mempool(device, snapshot);
-	else
-		a6xx_snapshot_mempool(device, snapshot);
+	a6xx_snapshot_mempool(device, snapshot);
 
 	if (sptprac_on) {
 		/* Shader memory */
@@ -1947,21 +1952,11 @@ void a6xx_snapshot(struct adreno_device *adreno_dev,
 		/* registers dumped through DBG AHB */
 		a6xx_snapshot_dbgahb_regs(device, snapshot);
 
-		if (!a6xx_is_smmu_stalled(device))
-			memset(a6xx_crashdump_registers->hostptr, 0xaa,
-					a6xx_crashdump_registers->size);
-	}
-
-	if (adreno_is_a660(adreno_dev)) {
-		u32 val;
-
-		kgsl_regread(device, A6XX_RBBM_SNAPSHOT_STATUS, &val);
-
-		if (!val)
-			dev_err(device->dev,
-				"Interface signals may have changed during snapshot\n");
-
-		kgsl_regwrite(device, A6XX_RBBM_SNAPSHOT_STATUS, 0x0);
+		/* if SMMU is stalled we don't run crash dump */
+		kgsl_regread(device, A6XX_RBBM_STATUS3, &val);
+		if (!(val & BIT(24)))
+			memset(a6xx_crashdump_registers.hostptr, 0xaa,
+					a6xx_crashdump_registers.size);
 	}
 
 	/* Preemption record */
@@ -1970,7 +1965,7 @@ void a6xx_snapshot(struct adreno_device *adreno_dev,
 			kgsl_snapshot_add_section(device,
 				KGSL_SNAPSHOT_SECTION_GPU_OBJECT_V2,
 				snapshot, snapshot_preemption_record,
-				rb->preemption_desc);
+				&rb->preemption_desc);
 		}
 	}
 }
@@ -1984,11 +1979,6 @@ static int _a6xx_crashdump_init_mvc(struct adreno_device *adreno_dev,
 
 	for (i = 0; i < ARRAY_SIZE(a6xx_clusters); i++) {
 		struct a6xx_cluster_registers *cluster = &a6xx_clusters[i];
-
-		/* Skip registers that dont exists on targets other than A660 */
-		if (!adreno_is_a660(adreno_dev) &&
-				(cluster->regs == a660_fe_cluster))
-			continue;
 
 		/* The VPC registers are driven by VPC_PS cluster on a650 */
 		if (adreno_is_a650_family(adreno_dev) &&
@@ -2015,7 +2005,7 @@ static int _a6xx_crashdump_init_mvc(struct adreno_device *adreno_dev,
 			for (k = 0; k < cluster->num_sets; k++) {
 				count = REG_PAIR_COUNT(cluster->regs, k);
 				ptr[qwords++] =
-				a6xx_crashdump_registers->gpuaddr + *offset;
+				a6xx_crashdump_registers.gpuaddr + *offset;
 				ptr[qwords++] =
 				(((uint64_t)cluster->regs[2 * k]) << 44) |
 						count;
@@ -2043,7 +2033,7 @@ static int _a6xx_crashdump_init_shader(struct a6xx_shader_block *block,
 			(1 << 21) | 1;
 
 		/* Read all the data in one chunk */
-		ptr[qwords++] = a6xx_crashdump_registers->gpuaddr + *offset;
+		ptr[qwords++] = a6xx_crashdump_registers.gpuaddr + *offset;
 		ptr[qwords++] =
 			(((uint64_t) A6XX_HLSQ_DBG_AHB_READ_APERTURE << 44)) |
 			block->sz;
@@ -2086,7 +2076,7 @@ static int _a6xx_crashdump_init_ctx_dbgahb(uint64_t *ptr, uint64_t *offset)
 
 				count = REG_PAIR_COUNT(cluster->regs, k);
 				ptr[qwords++] =
-				a6xx_crashdump_registers->gpuaddr + *offset;
+				a6xx_crashdump_registers.gpuaddr + *offset;
 				ptr[qwords++] =
 				(((uint64_t)(A6XX_HLSQ_DBG_AHB_READ_APERTURE +
 					start - cluster->regbase / 4) << 44)) |
@@ -2121,7 +2111,7 @@ static int _a6xx_crashdump_init_non_ctx_dbgahb(uint64_t *ptr, uint64_t *offset)
 
 			count = REG_PAIR_COUNT(regs->regs, k);
 			ptr[qwords++] =
-				a6xx_crashdump_registers->gpuaddr + *offset;
+				a6xx_crashdump_registers.gpuaddr + *offset;
 			ptr[qwords++] =
 				(((uint64_t)(A6XX_HLSQ_DBG_AHB_READ_APERTURE +
 					start - regs->regbase / 4) << 44)) |
@@ -2142,8 +2132,8 @@ void a6xx_crashdump_init(struct adreno_device *adreno_dev)
 	uint64_t *ptr;
 	uint64_t offset = 0;
 
-	if (!IS_ERR_OR_NULL(a6xx_capturescript) &&
-		!IS_ERR_OR_NULL(a6xx_crashdump_registers))
+	if (a6xx_capturescript.gpuaddr != 0 &&
+		a6xx_crashdump_registers.gpuaddr != 0)
 		return;
 
 	/*
@@ -2158,11 +2148,6 @@ void a6xx_crashdump_init(struct adreno_device *adreno_dev)
 	 */
 	for (i = 0; i < ARRAY_SIZE(a6xx_reg_list); i++) {
 		struct reg_list *regs = &a6xx_reg_list[i];
-
-		/* Skip registers that dont exists on targets other than A660 */
-		if (!adreno_is_a660(adreno_dev) &&
-			(regs->regs == a660_registers))
-			continue;
 
 		/* 16 bytes for programming the aperture */
 		if (regs->sel)
@@ -2184,20 +2169,23 @@ void a6xx_crashdump_init(struct adreno_device *adreno_dev)
 	 * read the data) and then a block specific number of bytes to hold
 	 * the data
 	 */
-	for (i = 0; i < ARRAY_SIZE(a6xx_shader_blocks); i++) {
-		script_size += 32 * A6XX_NUM_SHADER_BANKS;
-		data_size += a6xx_shader_blocks[i].sz * sizeof(unsigned int) *
-			A6XX_NUM_SHADER_BANKS;
+	if (adreno_is_a615_family(adreno_dev)) {
+		for (i = 0; i < ARRAY_SIZE(a615_shader_blocks); i++) {
+			script_size += 32 * A6XX_NUM_SHADER_BANKS;
+			data_size += a615_shader_blocks[i].sz *
+				sizeof(unsigned int) * A6XX_NUM_SHADER_BANKS;
+		}
+	} else {
+		for (i = 0; i < ARRAY_SIZE(a6xx_shader_blocks); i++) {
+			script_size += 32 * A6XX_NUM_SHADER_BANKS;
+			data_size += a6xx_shader_blocks[i].sz *
+				sizeof(unsigned int) * A6XX_NUM_SHADER_BANKS;
+		}
 	}
 
 	/* Calculate the script and data size for MVC registers */
 	for (i = 0; i < ARRAY_SIZE(a6xx_clusters); i++) {
 		struct a6xx_cluster_registers *cluster = &a6xx_clusters[i];
-
-		/* Skip registers that dont exists on targets other than A660 */
-		if (!adreno_is_a660(adreno_dev) &&
-				(cluster->regs == a660_fe_cluster))
-			continue;
 
 		/* 16 bytes if cluster sel exists */
 		if (cluster->sel)
@@ -2266,34 +2254,24 @@ void a6xx_crashdump_init(struct adreno_device *adreno_dev)
 	/* Now allocate the script and data buffers */
 
 	/* The script buffers needs 2 extra qwords on the end */
-	if (IS_ERR_OR_NULL(a6xx_capturescript))
-		a6xx_capturescript = kgsl_allocate_global(device,
-			script_size + 16, 0, KGSL_MEMFLAGS_GPUREADONLY,
-			KGSL_MEMDESC_PRIVILEGED, "capturescript");
-
-	if (IS_ERR(a6xx_capturescript))
+	if (kgsl_allocate_global(device, &a6xx_capturescript,
+		script_size + 16, KGSL_MEMFLAGS_GPUREADONLY,
+		KGSL_MEMDESC_PRIVILEGED, "capturescript"))
 		return;
 
-	if (IS_ERR_OR_NULL(a6xx_crashdump_registers))
-		a6xx_crashdump_registers = kgsl_allocate_global(device,
-			data_size, 0, 0, KGSL_MEMDESC_PRIVILEGED,
-			"capturescript_regs");
-
-	if (IS_ERR(a6xx_crashdump_registers))
+	if (kgsl_allocate_global(device, &a6xx_crashdump_registers, data_size,
+		0, KGSL_MEMDESC_PRIVILEGED, "capturescript_regs")) {
+		kgsl_free_global(KGSL_DEVICE(adreno_dev), &a6xx_capturescript);
 		return;
+	}
 
 	/* Build the crash script */
 
-	ptr = (uint64_t *)a6xx_capturescript->hostptr;
+	ptr = (uint64_t *)a6xx_capturescript.hostptr;
 
 	/* For the registers, program a read command for each pair */
 	for (i = 0; i < ARRAY_SIZE(a6xx_reg_list); i++) {
 		struct reg_list *regs = &a6xx_reg_list[i];
-
-		/* Skip registers that dont exists on targets other than A660 */
-		if (!adreno_is_a660(adreno_dev) &&
-			(regs->regs == a660_registers))
-			continue;
 
 		regs->offset = offset;
 
@@ -2306,16 +2284,23 @@ void a6xx_crashdump_init(struct adreno_device *adreno_dev)
 
 		for (j = 0; j < regs->count; j++) {
 			unsigned int r = REG_PAIR_COUNT(regs->regs, j);
-			*ptr++ = a6xx_crashdump_registers->gpuaddr + offset;
+			*ptr++ = a6xx_crashdump_registers.gpuaddr + offset;
 			*ptr++ = (((uint64_t) regs->regs[2 * j]) << 44) | r;
 			offset += r * sizeof(unsigned int);
 		}
 	}
 
 	/* Program each shader block */
-	for (i = 0; i < ARRAY_SIZE(a6xx_shader_blocks); i++) {
-		ptr += _a6xx_crashdump_init_shader(&a6xx_shader_blocks[i], ptr,
-							&offset);
+	if (adreno_is_a615_family(adreno_dev)) {
+		for (i = 0; i < ARRAY_SIZE(a615_shader_blocks); i++)
+			ptr += _a6xx_crashdump_init_shader(
+					&a615_shader_blocks[i], ptr,
+					&offset);
+	} else {
+		for (i = 0; i < ARRAY_SIZE(a6xx_shader_blocks); i++)
+			ptr += _a6xx_crashdump_init_shader(
+					&a6xx_shader_blocks[i], ptr,
+					&offset);
 	}
 
 	/* Program the capturescript for the MVC regsiters */
@@ -2326,13 +2311,13 @@ void a6xx_crashdump_init(struct adreno_device *adreno_dev)
 	ptr += _a6xx_crashdump_init_non_ctx_dbgahb(ptr, &offset);
 
 	/* Save CD register end pointer to check CD status completion */
-	a6xx_cd_reg_end = a6xx_crashdump_registers->hostptr + offset;
+	a6xx_cd_reg_end = a6xx_crashdump_registers.hostptr + offset;
 
-	memset(a6xx_crashdump_registers->hostptr, 0xaa,
-			a6xx_crashdump_registers->size);
+	memset(a6xx_crashdump_registers.hostptr, 0xaa,
+			a6xx_crashdump_registers.size);
 
 	/* Program the capturescript to read the last register entry */
-	*ptr++ = a6xx_crashdump_registers->gpuaddr + offset;
+	*ptr++ = a6xx_crashdump_registers.gpuaddr + offset;
 	*ptr++ = (((uint64_t) A6XX_CP_CRASH_DUMP_STATUS) << 44) | (uint64_t) 1;
 
 	*ptr++ = 0;

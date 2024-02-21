@@ -326,7 +326,7 @@ of_coresight_get_reg_clk(struct device *dev, const struct device_node *node)
 	return reg_clk;
 }
 #endif
-static int of_get_coresight_platform_data(struct device *dev,
+int of_get_coresight_platform_data(struct device *dev,
 					  struct coresight_platform_data *pdata)
 {
 	int ret = 0;
@@ -381,6 +381,8 @@ static int of_get_coresight_platform_data(struct device *dev,
 
 	return 0;
 }
+EXPORT_SYMBOL_GPL(of_get_coresight_platform_data);
+
 #else
 static inline int
 of_get_coresight_platform_data(struct device *dev,

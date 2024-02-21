@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: GPL-2.0 */
 /*
  * Copyright (c) 2016-2020, The Linux Foundation. All rights reserved.
  */
@@ -26,12 +26,12 @@ int kgsl_devfreq_del_notifier(struct device *device,
 	struct notifier_block *block);
 
 /* same as KGSL_MAX_PWRLEVELS */
-#define MSM_ADRENO_MAX_PWRLEVELS 16
+#define MSM_ADRENO_MAX_PWRLEVELS 10
 
 struct xstats {
 	u64 ram_time;
 	u64 ram_wait;
-	int buslevel;
+	int mod;
 };
 
 struct devfreq_msm_adreno_tz_data {
@@ -54,15 +54,14 @@ struct devfreq_msm_adreno_tz_data {
 		u32 *down;
 		s32 *p_up;
 		s32 *p_down;
-		u32 *ib_kbps;
+		unsigned int *index;
+		uint64_t *ib;
 		bool floating;
 	} bus;
 	unsigned int device_id;
 	bool is_64;
 	bool disable_busy_time_burst;
 	bool ctxt_aware_enable;
-	/* Multiplier to change gpu busy status */
-	u32 mod_percent;
 };
 
 struct msm_adreno_extended_profile {

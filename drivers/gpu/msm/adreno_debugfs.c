@@ -1,17 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2002,2008-2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2002,2008-2021, The Linux Foundation. All rights reserved.
  */
 
 #include <linux/debugfs.h>
+#include <linux/msm_kgsl.h>
 
 #include "adreno.h"
 extern struct dentry *kgsl_debugfs_dir;
-
-static void set_isdb(struct adreno_device *adreno_dev, void *priv)
-{
-	set_bit(ADRENO_DEVICE_ISDB_ENABLED, &adreno_dev->priv);
-}
 
 static int _isdb_set(void *data, u64 val)
 {
@@ -22,11 +18,19 @@ static int _isdb_set(void *data, u64 val)
 	if (test_bit(ADRENO_DEVICE_ISDB_ENABLED, &adreno_dev->priv))
 		return 0;
 
+	mutex_lock(&device->mutex);
+
 	/*
 	 * Bring down the GPU so we can bring it back up with the correct power
 	 * and clock settings
 	 */
-	return  adreno_power_cycle(adreno_dev, set_isdb, NULL);
+	kgsl_pwrctrl_change_state(device, KGSL_STATE_SUSPEND);
+	set_bit(ADRENO_DEVICE_ISDB_ENABLED, &adreno_dev->priv);
+	kgsl_pwrctrl_change_state(device, KGSL_STATE_SLUMBER);
+
+	mutex_unlock(&device->mutex);
+
+	return 0;
 }
 
 static int _isdb_get(void *data, u64 *val)
@@ -54,9 +58,14 @@ static int _lm_limit_set(void *data, u64 val)
 	else if (val < 3000)
 		val = 3000;
 
-	if (adreno_dev->lm_enabled)
-		return adreno_power_cycle_u32(adreno_dev,
-			&adreno_dev->lm_limit, val);
+	adreno_dev->lm_limit = val;
+
+	if (test_bit(ADRENO_LM_CTRL, &adreno_dev->pwrctrl_flag)) {
+		mutex_lock(&device->mutex);
+		kgsl_pwrctrl_change_state(device, KGSL_STATE_SUSPEND);
+		kgsl_pwrctrl_change_state(device, KGSL_STATE_SLUMBER);
+		mutex_unlock(&device->mutex);
+	}
 
 	return 0;
 }
@@ -138,8 +147,8 @@ static void sync_event_print(struct seq_file *s,
 		break;
 	}
 	case KGSL_CMD_SYNCPOINT_TYPE_FENCE: {
-		int i;
 		struct event_fence_info *info = sync_event->priv;
+		int i;
 
 		for (i = 0; info && i < info->num_fences; i++)
 			seq_printf(s, "sync: %s",
@@ -147,8 +156,8 @@ static void sync_event_print(struct seq_file *s,
 		break;
 	}
 	case KGSL_CMD_SYNCPOINT_TYPE_TIMELINE: {
-		int j;
 		struct event_timeline_info *info = sync_event->priv;
+		int j;
 
 		for (j = 0; info && info[j].timeline; j++)
 			seq_printf(s, "timeline: %d seqno: %d",
@@ -166,13 +175,39 @@ struct flag_entry {
 	const char *str;
 };
 
-static void _print_flags(struct seq_file *s, const struct flag_entry *table,
-			unsigned long flags)
+static const struct flag_entry drawobj_flags[] = {KGSL_DRAWOBJ_FLAGS};
+
+static const struct flag_entry cmdobj_priv[] = {
+	{ BIT(CMDOBJ_SKIP), "skip"},
+	{ BIT(CMDOBJ_FORCE_PREAMBLE), "force_preamble"},
+	{ BIT(CMDOBJ_WFI), "wait_for_idle" },
+};
+
+static const struct flag_entry context_flags[] = {KGSL_CONTEXT_FLAGS};
+
+/*
+ * Note that the ADRENO_CONTEXT_* flags start at
+ * KGSL_CONTEXT_PRIV_DEVICE_SPECIFIC so it is ok to cross the streams here.
+ */
+static const struct flag_entry context_priv[] = {
+	{ BIT(KGSL_CONTEXT_PRIV_SUBMITTED), "submitted"},
+	{ BIT(KGSL_CONTEXT_PRIV_DETACHED), "detached"},
+	{ BIT(KGSL_CONTEXT_PRIV_INVALID), "invalid"},
+	{ BIT(KGSL_CONTEXT_PRIV_PAGEFAULT), "pagefault"},
+	{ BIT(ADRENO_CONTEXT_FAULT), "fault"},
+	{ BIT(ADRENO_CONTEXT_GPU_HANG), "gpu_hang"},
+	{ BIT(ADRENO_CONTEXT_GPU_HANG_FT), "gpu_hang_ft"},
+	{ BIT(ADRENO_CONTEXT_SKIP_EOF), "skip_end_of_frame" },
+	{ BIT(ADRENO_CONTEXT_FORCE_PREAMBLE), "force_preamble"},
+};
+
+static void print_flags(struct seq_file *s, const struct flag_entry *table,
+			size_t table_size, unsigned long flags)
 {
 	int i;
 	int first = 1;
 
-	for (i = 0; table[i].str; i++) {
+	for (i = 0; i < table_size; i++) {
 		if (flags & table[i].mask) {
 			seq_printf(s, "%c%s", first ? '\0' : '|', table[i].str);
 			flags &= ~(table[i].mask);
@@ -186,13 +221,6 @@ static void _print_flags(struct seq_file *s, const struct flag_entry *table,
 	if (first)
 		seq_puts(s, "None");
 }
-
-#define print_flags(_s, _flag, _array...)		\
-	({						\
-		const struct flag_entry symbols[] =   \
-			{ _array, { -1, NULL } };	\
-		_print_flags(_s, symbols, _flag);	\
-	 })
 
 static void syncobj_print(struct seq_file *s,
 			struct kgsl_drawobj_sync *syncobj)
@@ -226,10 +254,8 @@ static void cmdobj_print(struct seq_file *s,
 	seq_printf(s, "\t %u ", drawobj->timestamp);
 
 	seq_puts(s, " priv: ");
-	print_flags(s, cmdobj->priv,
-		{ BIT(CMDOBJ_SKIP), "skip"},
-		{ BIT(CMDOBJ_FORCE_PREAMBLE), "force_preamble"},
-		{ BIT(CMDOBJ_WFI), "wait_for_idle" });
+	print_flags(s, cmdobj_priv, ARRAY_SIZE(cmdobj_priv),
+				cmdobj->priv);
 }
 
 static void drawobj_print(struct seq_file *s,
@@ -245,9 +271,22 @@ static void drawobj_print(struct seq_file *s,
 		cmdobj_print(s, CMDOBJ(drawobj));
 
 	seq_puts(s, " flags: ");
-	print_flags(s, drawobj->flags, KGSL_DRAWOBJ_FLAGS),
+	print_flags(s, drawobj_flags, ARRAY_SIZE(drawobj_flags),
+		    drawobj->flags);
+
 	kgsl_drawobj_put(drawobj);
 	seq_puts(s, "\n");
+}
+
+static const char *ctx_type_str(unsigned int type)
+{
+	int i;
+	struct flag_entry table[] = {KGSL_CONTEXT_TYPES};
+
+	for (i = 0; i < ARRAY_SIZE(table); i++)
+		if (type == table[i].mask)
+			return table[i].str;
+	return "UNKNOWN";
 }
 
 static int ctx_print(struct seq_file *s, void *unused)
@@ -259,26 +298,19 @@ static int ctx_print(struct seq_file *s, void *unused)
 
 	seq_printf(s, "id: %u type: %s priority: %d process: %s (%d) tid: %d\n",
 		   drawctxt->base.id,
-		   kgsl_context_type(drawctxt->type),
+		   ctx_type_str(drawctxt->type),
 		   drawctxt->base.priority,
 		   drawctxt->base.proc_priv->comm,
 		   pid_nr(drawctxt->base.proc_priv->pid),
 		   drawctxt->base.tid);
 
 	seq_puts(s, "flags: ");
-	print_flags(s, drawctxt->base.flags & ~(KGSL_CONTEXT_PRIORITY_MASK
-		| KGSL_CONTEXT_TYPE_MASK), KGSL_CONTEXT_FLAGS);
+	print_flags(s, context_flags, ARRAY_SIZE(context_flags),
+		    drawctxt->base.flags & ~(KGSL_CONTEXT_PRIORITY_MASK
+						| KGSL_CONTEXT_TYPE_MASK));
 	seq_puts(s, " priv: ");
-	print_flags(s, drawctxt->base.priv,
-		{ BIT(KGSL_CONTEXT_PRIV_SUBMITTED), "submitted"},
-		{ BIT(KGSL_CONTEXT_PRIV_DETACHED), "detached"},
-		{ BIT(KGSL_CONTEXT_PRIV_INVALID), "invalid"},
-		{ BIT(KGSL_CONTEXT_PRIV_PAGEFAULT), "pagefault"},
-		{ BIT(ADRENO_CONTEXT_FAULT), "fault"},
-		{ BIT(ADRENO_CONTEXT_GPU_HANG), "gpu_hang"},
-		{ BIT(ADRENO_CONTEXT_GPU_HANG_FT), "gpu_hang_ft"},
-		{ BIT(ADRENO_CONTEXT_SKIP_EOF), "skip_end_of_frame" },
-		{ BIT(ADRENO_CONTEXT_FORCE_PREAMBLE), "force_preamble"});
+	print_flags(s, context_priv, ARRAY_SIZE(context_priv),
+			drawctxt->base.priv);
 	seq_puts(s, "\n");
 
 	seq_puts(s, "timestamps: ");
@@ -314,14 +346,16 @@ static int ctx_print(struct seq_file *s, void *unused)
 static int ctx_open(struct inode *inode, struct file *file)
 {
 	int ret;
-	struct adreno_context *ctx = inode->i_private;
+	unsigned int id = (unsigned int)(unsigned long)inode->i_private;
+	struct kgsl_context *context;
 
-	if (!_kgsl_context_get(&ctx->base))
+	context = kgsl_context_get(kgsl_get_device(KGSL_DEVICE_3D0), id);
+	if (context == NULL)
 		return -ENODEV;
 
-	ret = single_open(file, ctx_print, &ctx->base);
+	ret = single_open(file, ctx_print, context);
 	if (ret)
-		kgsl_context_put(&ctx->base);
+		kgsl_context_put(context);
 	return ret;
 }
 
@@ -350,16 +384,11 @@ adreno_context_debugfs_init(struct adreno_device *adreno_dev,
 {
 	unsigned char name[16];
 
-	/*
-	 * Get the context here to make sure it still exists for the life of the
-	 * file
-	 */
-	_kgsl_context_get(&ctx->base);
-
 	snprintf(name, sizeof(name), "%d", ctx->base.id);
 
 	ctx->debug_root = debugfs_create_file(name, 0444,
-				adreno_dev->ctx_d_debugfs, ctx, &ctx_fops);
+				adreno_dev->ctx_d_debugfs,
+				(void *)(unsigned long)ctx->base.id, &ctx_fops);
 }
 
 void adreno_debugfs_init(struct adreno_device *adreno_dev)

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2016-2021, The Linux Foundation. All rights reserved.
- * Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 /*
@@ -31,10 +31,11 @@
 #include "kgsl_trace.h"
 
 /*
- * Define an kmem cache for the memobj structures since we
+ * Define an kmem cache for the memobj & sparseobj structures since we
  * allocate and free them so frequently
  */
 static struct kmem_cache *memobjs_cache;
+static struct kmem_cache *sparseobjs_cache;
 
 static void syncobj_destroy_object(struct kgsl_drawobj *drawobj)
 {
@@ -68,6 +69,11 @@ static void cmdobj_destroy_object(struct kgsl_drawobj *drawobj)
 static void timelineobj_destroy_object(struct kgsl_drawobj *drawobj)
 {
 	kfree(TIMELINEOBJ(drawobj));
+}
+
+static void sparseobj_destroy_object(struct kgsl_drawobj *drawobj)
+{
+	kfree(SPARSEOBJ(drawobj));
 }
 
 void kgsl_drawobj_destroy_object(struct kref *kref)
@@ -254,7 +260,30 @@ static void drawobj_sync_func(struct kgsl_device *device,
 	kgsl_drawobj_put(&event->syncobj->base);
 }
 
-static void drawobj_sync_timeline_fence_work(struct work_struct *work)
+static inline void memobj_list_free(struct list_head *list)
+{
+	struct kgsl_memobj_node *mem, *tmpmem;
+
+	/* Free the cmd mem here */
+	list_for_each_entry_safe(mem, tmpmem, list, node) {
+		list_del_init(&mem->node);
+		kmem_cache_free(memobjs_cache, mem);
+	}
+}
+
+static void drawobj_destroy_sparse(struct kgsl_drawobj *drawobj)
+{
+	struct kgsl_sparseobj_node *mem, *tmpmem;
+	struct list_head *list = &SPARSEOBJ(drawobj)->sparselist;
+
+	/* Free the sparse mem here */
+	list_for_each_entry_safe(mem, tmpmem, list, node) {
+		list_del_init(&mem->node);
+		kmem_cache_free(sparseobjs_cache, mem);
+	}
+}
+
+static void drawobj_sync_timeline_fence_work(struct irq_work *work)
 {
 	struct kgsl_drawobj_sync_event *event = container_of(work,
 		struct kgsl_drawobj_sync_event, work);
@@ -263,46 +292,18 @@ static void drawobj_sync_timeline_fence_work(struct work_struct *work)
 	kgsl_drawobj_put(&event->syncobj->base);
 }
 
-static void trace_syncpoint_timeline_fence(struct kgsl_drawobj_sync *syncobj,
-	struct dma_fence *f, bool expire)
-{
-	struct dma_fence_array *array = to_dma_fence_array(f);
-	struct dma_fence **fences = &f;
-	u32 num_fences = 1;
-	int i;
-
-	if (array) {
-		num_fences = array->num_fences;
-		fences = array->fences;
-	}
-
-	for (i = 0; i < num_fences; i++) {
-		char fence_name[KGSL_FENCE_NAME_LEN];
-
-		snprintf(fence_name, sizeof(fence_name), "%s:%llu",
-			fences[i]->ops->get_timeline_name(fences[i]),
-			fences[i]->seqno);
-		if (expire)
-			trace_syncpoint_fence_expire(syncobj, fence_name);
-		else
-			trace_syncpoint_fence(syncobj, fence_name);
-	}
-}
-
 static void drawobj_sync_timeline_fence_callback(struct dma_fence *f,
 		struct dma_fence_cb *cb)
 {
 	struct kgsl_drawobj_sync_event *event = container_of(cb,
 		struct kgsl_drawobj_sync_event, cb);
 
-	trace_syncpoint_timeline_fence(event->syncobj, f, true);
-
 	/*
 	 * Mark the event as synced and then fire off a worker to handle
 	 * removing the fence
 	 */
 	if (drawobj_sync_expire(event->device, event))
-		queue_work(kgsl_driver.mem_workqueue, &event->work);
+		irq_work_queue(&event->work);
 }
 
 static void syncobj_destroy(struct kgsl_drawobj *drawobj)
@@ -378,7 +379,6 @@ static void timelineobj_destroy(struct kgsl_drawobj *drawobj)
 static void cmdobj_destroy(struct kgsl_drawobj *drawobj)
 {
 	struct kgsl_drawobj_cmd *cmdobj = CMDOBJ(drawobj);
-	struct kgsl_memobj_node *mem, *tmpmem;
 
 	/*
 	 * Release the refcount on the mem entry associated with the
@@ -387,17 +387,14 @@ static void cmdobj_destroy(struct kgsl_drawobj *drawobj)
 	if (cmdobj->base.flags & KGSL_DRAWOBJ_PROFILING)
 		kgsl_mem_entry_put(cmdobj->profiling_buf_entry);
 
-	/* Destroy the command list */
-	list_for_each_entry_safe(mem, tmpmem, &cmdobj->cmdlist, node) {
-		list_del_init(&mem->node);
-		kmem_cache_free(memobjs_cache, mem);
-	}
+	/* Destroy the cmdlist we created */
+	memobj_list_free(&cmdobj->cmdlist);
 
-	/* Destroy the memory list */
-	list_for_each_entry_safe(mem, tmpmem, &cmdobj->memlist, node) {
-		list_del_init(&mem->node);
-		kmem_cache_free(memobjs_cache, mem);
-	}
+	/* Destroy the memlist we created */
+	memobj_list_free(&cmdobj->memlist);
+
+	if (drawobj->type & CMDOBJ_TYPE)
+		atomic_dec(&drawobj->context->proc_priv->cmd_count);
 }
 
 /**
@@ -417,6 +414,7 @@ void kgsl_drawobj_destroy(struct kgsl_drawobj *drawobj)
 
 	kgsl_drawobj_put(drawobj);
 }
+EXPORT_SYMBOL(kgsl_drawobj_destroy);
 
 static bool drawobj_sync_fence_func(void *priv)
 {
@@ -499,7 +497,7 @@ static int drawobj_add_sync_timeline(struct kgsl_device *device,
 	event->device = device;
 	event->context = NULL;
 	event->fence = fence;
-	INIT_WORK(&event->work, drawobj_sync_timeline_fence_work);
+	init_irq_work(&event->work, drawobj_sync_timeline_fence_work);
 
 	INIT_LIST_HEAD(&event->cb.node);
 
@@ -523,11 +521,9 @@ static int drawobj_add_sync_timeline(struct kgsl_device *device,
 		}
 
 		kgsl_drawobj_put(drawobj);
-		return ret;
 	}
 
-	trace_syncpoint_timeline_fence(event->syncobj, event->fence, false);
-	return 0;
+	return ret;
 }
 
 static int drawobj_add_sync_fence(struct kgsl_device *device,
@@ -876,7 +872,8 @@ int kgsl_drawobj_add_timeline(struct kgsl_device_private *dev_priv,
 		return -EINVAL;
 
 	timelineobj->timelines = kvcalloc(cmd.count,
-		sizeof(*timelineobj->timelines), GFP_KERNEL);
+		sizeof(*timelineobj->timelines),
+		GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN);
 	if (!timelineobj->timelines)
 		return -ENOMEM;
 
@@ -920,6 +917,40 @@ err:
 	kvfree(timelineobj->timelines);
 	timelineobj->timelines = NULL;
 	return ret;
+}
+
+/**
+ * kgsl_drawobj_sparse_create() - Create a new sparse obj structure
+ * @device: Pointer to a KGSL device struct
+ * @context: Pointer to a KGSL context struct
+ * @flags: Flags for the sparse obj
+ *
+ * Allocate an new kgsl_drawobj_sparse structure
+ */
+struct kgsl_drawobj_sparse *kgsl_drawobj_sparse_create(
+		struct kgsl_device *device,
+		struct kgsl_context *context, unsigned int flags)
+{
+	int ret;
+	struct kgsl_drawobj_sparse *sparseobj =
+			kzalloc(sizeof(*sparseobj), GFP_KERNEL);
+
+	if (!sparseobj)
+		return ERR_PTR(-ENOMEM);
+
+	ret = drawobj_init(device,
+		context, &sparseobj->base, SPARSEOBJ_TYPE);
+	if (ret) {
+		kfree(sparseobj);
+		return ERR_PTR(ret);
+	}
+
+	INIT_LIST_HEAD(&sparseobj->sparselist);
+
+	sparseobj->base.destroy = drawobj_destroy_sparse;
+	sparseobj->base.destroy_object = sparseobj_destroy_object;
+
+	return sparseobj;
 }
 
 /**
@@ -995,6 +1026,9 @@ struct kgsl_drawobj_cmd *kgsl_drawobj_cmd_create(struct kgsl_device *device,
 
 	INIT_LIST_HEAD(&cmdobj->cmdlist);
 	INIT_LIST_HEAD(&cmdobj->memlist);
+
+	if (type & CMDOBJ_TYPE)
+		atomic_inc(&context->proc_priv->cmd_count);
 
 	return cmdobj;
 }
@@ -1178,6 +1212,62 @@ static int kgsl_drawobj_add_memobject(struct list_head *head,
 	return 0;
 }
 
+static int kgsl_drawobj_add_sparseobject(struct list_head *head,
+		struct kgsl_sparse_binding_object *obj, unsigned int virt_id)
+{
+	struct kgsl_sparseobj_node *mem;
+
+	mem = kmem_cache_alloc(sparseobjs_cache, GFP_KERNEL);
+	if (mem == NULL)
+		return -ENOMEM;
+
+	mem->virt_id = virt_id;
+	mem->obj.id = obj->id;
+	mem->obj.virtoffset = obj->virtoffset;
+	mem->obj.physoffset = obj->physoffset;
+	mem->obj.size = obj->size;
+	mem->obj.flags = obj->flags;
+
+	list_add_tail(&mem->node, head);
+	return 0;
+}
+
+int kgsl_drawobj_sparse_add_sparselist(struct kgsl_device *device,
+		struct kgsl_drawobj_sparse *sparseobj, unsigned int id,
+		void __user *ptr, unsigned int size, unsigned int count)
+{
+	struct kgsl_sparse_binding_object obj;
+	int i, ret = 0;
+
+	ret = _verify_input_list(count, ptr, size);
+	if (ret <= 0)
+		return ret;
+
+	for (i = 0; i < count; i++) {
+		memset(&obj, 0, sizeof(obj));
+
+		ret = kgsl_copy_from_user(&obj, ptr, sizeof(obj), size);
+		if (ret)
+			return ret;
+
+		if (!(obj.flags & (KGSL_SPARSE_BIND | KGSL_SPARSE_UNBIND)))
+			return -EINVAL;
+
+		ret = kgsl_drawobj_add_sparseobject(&sparseobj->sparselist,
+			&obj, id);
+		if (ret)
+			return ret;
+
+		ptr += sizeof(obj);
+	}
+
+	sparseobj->size = size;
+	sparseobj->count = count;
+
+	return 0;
+}
+
+
 #define CMDLIST_FLAGS \
 	(KGSL_CMDLIST_IB | \
 	 KGSL_CMDLIST_CTXTSWITCH_PREAMBLE | \
@@ -1210,7 +1300,7 @@ int kgsl_drawobj_cmd_add_cmdlist(struct kgsl_device *device,
 		/* Sanity check the flags */
 		if (!(obj.flags & CMDLIST_FLAGS)) {
 			dev_err(device->dev,
-				     "invalid cmdobj ctxt %d flags %d id %d offset %llu addr %llx size %llu\n",
+				     "invalid cmdobj ctxt %d flags %d id %d offset %lld addr %lld size %lld\n",
 				     baseobj->context->id, obj.flags, obj.id,
 				     obj.offset, obj.gpuaddr, obj.size);
 			return -EINVAL;
@@ -1332,7 +1422,7 @@ int kgsl_drawobj_sync_add_synclist(struct kgsl_device *device,
 			return ret;
 
 		sync.type = syncpoint.type;
-		sync.priv = u64_to_user_ptr(syncpoint.priv);
+		sync.priv = to_user_ptr(syncpoint.priv);
 		sync.size = syncpoint.size;
 
 		ret = kgsl_drawobj_sync_add_sync(device, syncobj, &sync);
@@ -1348,13 +1438,15 @@ int kgsl_drawobj_sync_add_synclist(struct kgsl_device *device,
 void kgsl_drawobjs_cache_exit(void)
 {
 	kmem_cache_destroy(memobjs_cache);
+	kmem_cache_destroy(sparseobjs_cache);
 }
 
 int kgsl_drawobjs_cache_init(void)
 {
 	memobjs_cache = KMEM_CACHE(kgsl_memobj_node, 0);
+	sparseobjs_cache = KMEM_CACHE(kgsl_sparseobj_node, 0);
 
-	if (!memobjs_cache)
+	if (!memobjs_cache || !sparseobjs_cache)
 		return -ENOMEM;
 
 	return 0;

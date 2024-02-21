@@ -69,7 +69,7 @@ long adreno_ioctl_perfcounter_get(struct kgsl_device_private *dev_priv,
 	 * active count inside that function.
 	 */
 
-	result = adreno_perfcntr_active_oob_get(adreno_dev);
+	result = adreno_perfcntr_active_oob_get(device);
 	if (result) {
 		mutex_unlock(&device->mutex);
 		return (long)result;
@@ -88,7 +88,7 @@ long adreno_ioctl_perfcounter_get(struct kgsl_device_private *dev_priv,
 				get->countable, PERFCOUNTER_FLAG_NONE);
 	}
 
-	adreno_perfcntr_active_oob_put(adreno_dev);
+	adreno_perfcntr_active_oob_put(device);
 
 	mutex_unlock(&device->mutex);
 
@@ -151,6 +151,7 @@ static long adreno_ioctl_preemption_counters_query(
 		unsigned int cmd, void *data)
 {
 	struct adreno_device *adreno_dev = ADRENO_DEVICE(dev_priv->device);
+	struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
 	struct kgsl_preemption_counters_query *read = data;
 	int size_level = A5XX_CP_CTXRECORD_PREEMPTION_COUNTER_SIZE;
 	int levels_to_copy;
@@ -164,12 +165,11 @@ static long adreno_ioctl_preemption_counters_query(
 
 	/* Calculate number of preemption counter levels to copy to userspace */
 	levels_to_copy = (read->size_user / size_level);
+	if (levels_to_copy > gpudev->num_prio_levels)
+		levels_to_copy = gpudev->num_prio_levels;
 
-	levels_to_copy = min_t(int, levels_to_copy,
-		ARRAY_SIZE(adreno_dev->ringbuffers));
-
-	if (copy_to_user(u64_to_user_ptr(read->counters),
-			adreno_dev->preempt.scratch->hostptr,
+	if (copy_to_user((void __user *) (uintptr_t) read->counters,
+			adreno_dev->preempt.scratch.hostptr,
 			levels_to_copy * size_level))
 		return -EFAULT;
 

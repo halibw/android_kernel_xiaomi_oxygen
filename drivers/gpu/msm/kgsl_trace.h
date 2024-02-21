@@ -19,19 +19,6 @@
 #include "kgsl_drawobj.h"
 #include "kgsl_sharedmem.h"
 
-#define show_memtype(type) \
-	__print_symbolic(type, \
-		{ KGSL_MEM_ENTRY_KERNEL, "gpumem" }, \
-		{ KGSL_MEM_ENTRY_USER, "usermem" }, \
-		{ KGSL_MEM_ENTRY_ION, "ion" })
-
-#define show_constraint(type) \
-	__print_symbolic(type, \
-		{ KGSL_CONSTRAINT_NONE, "None" }, \
-		{ KGSL_CONSTRAINT_PWRLEVEL, "Pwrlevel" }, \
-		{ KGSL_CONSTRAINT_L3_NONE, "L3_none" }, \
-		{ KGSL_CONSTRAINT_L3_PWRLEVEL, "L3_pwrlevel" })
-
 struct kgsl_ringbuffer_issueibcmds;
 struct kgsl_device_waittimestamp;
 
@@ -80,7 +67,7 @@ TRACE_EVENT(kgsl_issueibcmds,
 		__entry->flags ? __print_flags(__entry->flags, "|",
 						KGSL_DRAWOBJ_FLAGS) : "None",
 		__entry->result,
-		kgsl_context_type(__entry->drawctxt_type)
+		__print_symbolic(__entry->drawctxt_type, KGSL_CONTEXT_TYPES)
 	)
 );
 
@@ -286,26 +273,6 @@ TRACE_EVENT(kgsl_pwrlevel,
 		__entry->prev_pwrlevel,
 		__entry->prev_freq
 	)
-);
-
-/*
- * Tracepoint for kgsl gpu_frequency
- */
-TRACE_EVENT(gpu_frequency,
-	TP_PROTO(unsigned int gpu_freq, unsigned int gpu_id),
-	TP_ARGS(gpu_freq, gpu_id),
-	TP_STRUCT__entry(
-		__field(unsigned int, gpu_freq)
-		__field(unsigned int, gpu_id)
-	),
-	TP_fast_assign(
-		__entry->gpu_freq = gpu_freq;
-		__entry->gpu_id = gpu_id;
-	),
-
-	TP_printk("gpu_freq=%luKhz gpu_id=%lu",
-		(unsigned long)__entry->gpu_freq,
-		(unsigned long)__entry->gpu_id)
 );
 
 TRACE_EVENT(kgsl_buslevel,
@@ -544,7 +511,7 @@ TRACE_EVENT(kgsl_mem_map,
 	TP_printk(
 		"gpuaddr=0x%llx size=%llu type=%s fd=%d tgid=%u usage=%s id=%u",
 		__entry->gpuaddr, __entry->size,
-		show_memtype(__entry->type),
+		__print_symbolic(__entry->type, KGSL_MEM_TYPES),
 		__entry->fd, __entry->tgid,
 		__entry->usage, __entry->id
 	)
@@ -579,7 +546,7 @@ TRACE_EVENT(kgsl_mem_free,
 	TP_printk(
 		"gpuaddr=0x%llx size=%llu type=%s tgid=%u usage=%s id=%u",
 		__entry->gpuaddr, __entry->size,
-		show_memtype(__entry->type),
+		__print_symbolic(__entry->type, KGSL_MEM_TYPES),
 		__entry->tgid, __entry->usage, __entry->id
 	)
 );
@@ -681,7 +648,7 @@ DECLARE_EVENT_CLASS(kgsl_mem_timestamp_template,
 		__get_str(device_name),
 		__entry->gpuaddr,
 		__entry->size,
-		show_memtype(__entry->type),
+		__print_symbolic(__entry->type, KGSL_MEM_TYPES),
 		__entry->usage,
 		__entry->id,
 		__entry->drawctxt_id,
@@ -736,7 +703,7 @@ TRACE_EVENT(kgsl_context_create,
 		__entry->flags ? __print_flags(__entry->flags, "|",
 						KGSL_CONTEXT_FLAGS) : "None",
 		__entry->priority,
-		kgsl_context_type(__entry->type)
+		__print_symbolic(__entry->type, KGSL_CONTEXT_TYPES)
 	)
 );
 
@@ -808,10 +775,9 @@ TRACE_EVENT(kgsl_user_pwrlevel_constraint,
 	TP_printk(
 		"d_name=%s ctx=%u constraint_type=%s constraint_subtype=%s",
 		__get_str(device_name), __entry->id,
-		show_constraint(__entry->type),
+		__print_symbolic(__entry->type, KGSL_CONSTRAINT_TYPES),
 		__print_symbolic(__entry->sub_type,
-			{ KGSL_CONSTRAINT_PWR_MIN, "Min" },
-			{ KGSL_CONSTRAINT_PWR_MAX, "Max" })
+		KGSL_CONSTRAINT_PWRLEVEL_SUBTYPES)
 	)
 );
 
@@ -839,7 +805,7 @@ TRACE_EVENT(kgsl_constraint,
 	TP_printk(
 		"d_name=%s constraint_type=%s constraint_value=%u status=%s",
 		__get_str(device_name),
-		show_constraint(__entry->type),
+		__print_symbolic(__entry->type, KGSL_CONSTRAINT_TYPES),
 		__entry->value,
 		__entry->on ? "ON" : "OFF"
 	)
@@ -900,6 +866,78 @@ TRACE_EVENT(kgsl_regwrite,
 	)
 );
 
+TRACE_EVENT(kgsl_popp_level,
+
+	TP_PROTO(struct kgsl_device *device, int level1, int level2),
+
+	TP_ARGS(device, level1, level2),
+
+	TP_STRUCT__entry(
+		__string(device_name, device->name)
+		__field(int, level1)
+		__field(int, level2)
+	),
+
+	TP_fast_assign(
+		__assign_str(device_name, device->name);
+		__entry->level1 = level1;
+		__entry->level2 = level2;
+	),
+
+	TP_printk(
+		"d_name=%s old level=%d new level=%d",
+		__get_str(device_name), __entry->level1, __entry->level2)
+);
+
+TRACE_EVENT(kgsl_popp_mod,
+
+	TP_PROTO(struct kgsl_device *device, int x, int y),
+
+	TP_ARGS(device, x, y),
+
+	TP_STRUCT__entry(
+		__string(device_name, device->name)
+		__field(int, x)
+		__field(int, y)
+	),
+
+	TP_fast_assign(
+		__assign_str(device_name, device->name);
+		__entry->x = x;
+		__entry->y = y;
+	),
+
+	TP_printk(
+		"d_name=%s GPU busy mod=%d bus busy mod=%d",
+		__get_str(device_name), __entry->x, __entry->y)
+);
+
+TRACE_EVENT(kgsl_popp_nap,
+
+	TP_PROTO(struct kgsl_device *device, int t, int nap, int percent),
+
+	TP_ARGS(device, t, nap, percent),
+
+	TP_STRUCT__entry(
+		__string(device_name, device->name)
+		__field(int, t)
+		__field(int, nap)
+		__field(int, percent)
+	),
+
+	TP_fast_assign(
+		__assign_str(device_name, device->name);
+		__entry->t = t;
+		__entry->nap = nap;
+		__entry->percent = percent;
+	),
+
+	TP_printk(
+		"d_name=%s nap time=%d number of naps=%d percentage=%d",
+		__get_str(device_name), __entry->t, __entry->nap,
+			__entry->percent)
+);
+
 TRACE_EVENT(kgsl_register_event,
 		TP_PROTO(unsigned int id, unsigned int timestamp, void *func),
 		TP_ARGS(id, timestamp, func),
@@ -939,9 +977,7 @@ TRACE_EVENT(kgsl_fire_event,
 		TP_printk(
 			"ctx=%u ts=%u type=%s age=%u cb=%pS",
 			__entry->id, __entry->ts,
-			__print_symbolic(__entry->type,
-				{ KGSL_EVENT_RETIRED, "retired" },
-				{ KGSL_EVENT_CANCELLED, "cancelled" }),
+			__print_symbolic(__entry->type, KGSL_EVENT_TYPES),
 			__entry->age, __entry->func)
 );
 
@@ -1055,6 +1091,101 @@ TRACE_EVENT(kgsl_msg,
 		"%s", __get_str(msg)
 	)
 );
+
+DECLARE_EVENT_CLASS(sparse_alloc_template,
+	TP_PROTO(unsigned int id, uint64_t size, unsigned int pagesize),
+	TP_ARGS(id, size, pagesize),
+	TP_STRUCT__entry(
+		__field(unsigned int, id)
+		__field(uint64_t, size)
+		__field(unsigned int, pagesize)
+	),
+	TP_fast_assign(
+		__entry->id = id;
+		__entry->size = size;
+		__entry->pagesize = pagesize;
+	),
+	TP_printk("id=%d size=0x%llX pagesize=0x%X",
+		__entry->id, __entry->size, __entry->pagesize)
+);
+
+DEFINE_EVENT(sparse_alloc_template, sparse_phys_alloc,
+	TP_PROTO(unsigned int id, uint64_t size, unsigned int pagesize),
+	TP_ARGS(id, size, pagesize)
+);
+
+DEFINE_EVENT(sparse_alloc_template, sparse_virt_alloc,
+	TP_PROTO(unsigned int id, uint64_t size, unsigned int pagesize),
+	TP_ARGS(id, size, pagesize)
+);
+
+DECLARE_EVENT_CLASS(sparse_free_template,
+	TP_PROTO(unsigned int id),
+	TP_ARGS(id),
+	TP_STRUCT__entry(
+		__field(unsigned int, id)
+	),
+	TP_fast_assign(
+		__entry->id = id;
+	),
+	TP_printk("id=%d", __entry->id)
+);
+
+DEFINE_EVENT(sparse_free_template, sparse_phys_free,
+	TP_PROTO(unsigned int id),
+	TP_ARGS(id)
+);
+
+DEFINE_EVENT(sparse_free_template, sparse_virt_free,
+	TP_PROTO(unsigned int id),
+	TP_ARGS(id)
+);
+
+TRACE_EVENT(sparse_bind,
+	TP_PROTO(unsigned int v_id, uint64_t v_off,
+		unsigned int p_id, uint64_t p_off,
+		uint64_t size, uint64_t flags),
+	TP_ARGS(v_id, v_off, p_id, p_off, size, flags),
+	TP_STRUCT__entry(
+		__field(unsigned int, v_id)
+		__field(uint64_t, v_off)
+		__field(unsigned int, p_id)
+		__field(uint64_t, p_off)
+		__field(uint64_t, size)
+		__field(uint64_t, flags)
+	),
+	TP_fast_assign(
+		__entry->v_id = v_id;
+		__entry->v_off = v_off;
+		__entry->p_id = p_id;
+		__entry->p_off = p_off;
+		__entry->size = size;
+		__entry->flags = flags;
+	),
+	TP_printk(
+	"v_id=%d v_off=0x%llX p_id=%d p_off=0x%llX size=0x%llX flags=0x%llX",
+		__entry->v_id, __entry->v_off,
+		__entry->p_id, __entry->p_off,
+		__entry->size, __entry->flags)
+);
+
+TRACE_EVENT(sparse_unbind,
+	TP_PROTO(unsigned int v_id, uint64_t v_off, uint64_t size),
+	TP_ARGS(v_id, v_off, size),
+	TP_STRUCT__entry(
+		__field(unsigned int, v_id)
+		__field(uint64_t, v_off)
+		__field(uint64_t, size)
+	),
+	TP_fast_assign(
+		__entry->v_id = v_id;
+		__entry->v_off = v_off;
+		__entry->size = size;
+	),
+	TP_printk("v_id=%d v_off=0x%llX size=0x%llX",
+		__entry->v_id, __entry->v_off, __entry->size)
+);
+
 
 TRACE_EVENT(kgsl_clock_throttling,
 	TP_PROTO(
@@ -1335,80 +1466,6 @@ TRACE_EVENT(kgsl_drawobj_timeline,
 	),
 	TP_printk("timeline=%u seqno=%llu",
 		__entry->timeline, __entry->seqno
-	)
-);
-
-TRACE_EVENT(kgsl_pool_add_page,
-	TP_PROTO(int order, u32 count),
-	TP_ARGS(order, count),
-	TP_STRUCT__entry(
-		__field(int, order)
-		__field(u32, count)
-	),
-	TP_fast_assign(
-		__entry->order = order;
-		__entry->count = count;
-	),
-	TP_printk("order=%d count=%u",
-		__entry->order, __entry->count
-	)
-);
-
-TRACE_EVENT(kgsl_pool_get_page,
-	TP_PROTO(int order, u32 count),
-	TP_ARGS(order, count),
-	TP_STRUCT__entry(
-		__field(int, order)
-		__field(u32, count)
-	),
-	TP_fast_assign(
-		__entry->order = order;
-		__entry->count = count;
-	),
-	TP_printk("order=%d count=%u",
-		__entry->order, __entry->count
-	)
-);
-
-TRACE_EVENT(kgsl_pool_alloc_page_system,
-	TP_PROTO(int order),
-	TP_ARGS(order),
-	TP_STRUCT__entry(
-		__field(int, order)
-	),
-	TP_fast_assign(
-		__entry->order = order;
-	),
-	TP_printk("order=%d",
-		__entry->order
-	)
-);
-
-TRACE_EVENT(kgsl_pool_try_page_lower,
-	TP_PROTO(int order),
-	TP_ARGS(order),
-	TP_STRUCT__entry(
-		__field(int, order)
-	),
-	TP_fast_assign(
-		__entry->order = order;
-	),
-	TP_printk("order=%d",
-		__entry->order
-	)
-);
-
-TRACE_EVENT(kgsl_pool_free_page,
-	TP_PROTO(int order),
-	TP_ARGS(order),
-	TP_STRUCT__entry(
-		__field(int, order)
-	),
-	TP_fast_assign(
-		__entry->order = order;
-	),
-	TP_printk("order=%d",
-		__entry->order
 	)
 );
 

@@ -1,6 +1,7 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: GPL-2.0 */
 /*
- * Copyright (c) 2002,2008-2011,2013,2015,2017,2019, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2002,2008-2011,2013,2015,2017 The Linux Foundation.
+ * All rights reserved.
  */
 #ifndef _KGSL_DEBUGFS_H
 #define _KGSL_DEBUGFS_H

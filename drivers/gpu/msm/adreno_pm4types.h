@@ -1,6 +1,6 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: GPL-2.0 */
 /*
- * Copyright (c) 2002,2007-2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2002,2007-2018,2020 The Linux Foundation. All rights reserved.
  * Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 #ifndef __ADRENO_PM4TYPES_H
@@ -48,7 +48,7 @@
 /* switches SMMU pagetable, used on a5xx only */
 #define CP_SMMU_TABLE_UPDATE 0x53
 
-/* Designate command streams to be executed before/after CP does state restore during preemption */
+/* Designate command streams to be executed before/after state restore */
 #define CP_SET_AMBLE		0x55
 
 /*  Set internal CP registers, used to indicate context save data addresses */
@@ -125,9 +125,6 @@
 
 /* PFP waits until the FIFO between the PFP and the ME is empty */
 #define CP_WAIT_FOR_ME		0x13
-
-/* Stall the SQE until the CP processing pipeline is empty */
-#define CP_WAIT_FOR_CP_FLUSH 0x13
 
 #define CP_SET_PROTECTED_MODE  0x5f /* sets the register protection mode */
 
@@ -368,6 +365,30 @@ static inline uint cp_wait_for_idle(struct adreno_device *adreno_dev,
 		*cmds++ = 0;
 	} else
 		*cmds++ = cp_type7_packet(CP_WAIT_FOR_IDLE, 0);
+
+	return cmds - start;
+}
+
+/**
+ * cp_invalidate_state - common function for invalidating cp
+ * state
+ * @adreno_dev: The adreno device
+ * @cmds: command pointer to add gpuaddr
+ */
+static inline uint cp_invalidate_state(struct adreno_device *adreno_dev,
+				uint *cmds)
+{
+	uint *start = cmds;
+
+	if (ADRENO_GPUREV(adreno_dev) < 500) {
+		*cmds++ = cp_type3_packet(CP_INVALIDATE_STATE, 1);
+		*cmds++ = 0x7fff;
+	} else {
+		*cmds++ = cp_type7_packet(CP_SET_DRAW_STATE, 3);
+		*cmds++ = 0x40000;
+		*cmds++ = 0;
+		*cmds++ = 0;
+	}
 
 	return cmds - start;
 }

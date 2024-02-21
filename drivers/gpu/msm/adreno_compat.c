@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2013-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2013-2019, The Linux Foundation. All rights reserved.
  * Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
@@ -28,7 +28,7 @@ int adreno_getproperty_compat(struct kgsl_device *device,
 			devinfo.device_id = device->id + 1;
 			devinfo.chip_id = adreno_dev->chipid;
 			devinfo.mmu_enabled =
-				kgsl_mmu_has_feature(device, KGSL_MMU_PAGED);
+				MMU_FEATURE(&device->mmu, KGSL_MMU_PAGED);
 			devinfo.gmem_gpubaseaddr = 0;
 			devinfo.gmem_sizebytes =
 					adreno_dev->gpucore->gmem_size;
@@ -50,12 +50,18 @@ int adreno_getproperty_compat(struct kgsl_device *device,
 				break;
 			}
 			memset(&shadowprop, 0, sizeof(shadowprop));
-			if (device->memstore->hostptr) {
-				/* Give a token address to identify memstore */
-				shadowprop.gpuaddr = (unsigned int)
-					KGSL_MEMSTORE_TOKEN_ADDRESS;
+			if (device->memstore.hostptr) {
+				/*
+				 * NOTE: with mmu enabled, gpuaddr doesn't mean
+				 * anything to mmap().
+				 * NOTE: shadowprop.gpuaddr is uint32
+				 * (because legacy) and the memstore gpuaddr is
+				 * 64 bit. Cast the memstore gpuaddr to uint32.
+				 */
+				shadowprop.gpuaddr =
+					(unsigned int) device->memstore.gpuaddr;
 				shadowprop.size =
-					(unsigned int) device->memstore->size;
+					(unsigned int) device->memstore.size;
 				/*
 				 * GSL needs this to be set, even if it
 				 * appears to be meaningless
@@ -139,7 +145,7 @@ static long adreno_ioctl_perfcounter_query_compat(
 	long result;
 
 	query.groupid = query32->groupid;
-	query.countables = compat_ptr(query32->countables);
+	query.countables = to_user_ptr(query32->countables);
 	query.count = query32->count;
 	query.max_counters = query32->max_counters;
 

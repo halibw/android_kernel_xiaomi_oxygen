@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Copyright (c) 2008-2015,2017,2019-2020 The Linux Foundation. All rights reserved.
+ * Copyright (c) 2008-2015,2017,2019 The Linux Foundation. All rights reserved.
  */
 #ifndef __ADRENO_PERFCOUNTER_H
 #define __ADRENO_PERFCOUNTER_H
@@ -8,7 +8,8 @@
 struct adreno_device;
 
 /* ADRENO_PERFCOUNTERS - Given an adreno device, return the perfcounters list */
-#define ADRENO_PERFCOUNTERS(_a) ((_a)->gpucore->perfcounters)
+#define ADRENO_PERFCOUNTERS(_a) \
+	(ADRENO_GPU_DEVICE(_a) ? ADRENO_GPU_DEVICE(_a)->perfcounters : NULL)
 
 #define PERFCOUNTER_FLAG_NONE 0x0
 #define PERFCOUNTER_FLAG_KERNEL 0x1
@@ -47,12 +48,6 @@ struct adreno_perfcount_group {
 	unsigned int reg_count;
 	const char *name;
 	unsigned long flags;
-	int (*enable)(struct adreno_device *adreno_dev,
-		const struct adreno_perfcount_group *group,
-		unsigned int counter, unsigned int countable);
-	u64 (*read)(struct adreno_device *adreno_dev,
-		const struct adreno_perfcount_group *group,
-		unsigned int counter);
 };
 
 /*
@@ -78,18 +73,34 @@ struct adreno_perfcount_group {
  * @group_count: total groups for this device
  */
 struct adreno_perfcounters {
-	const struct adreno_perfcount_group *groups;
+	struct adreno_perfcount_group *groups;
 	unsigned int group_count;
 };
 
-#define ADRENO_PERFCOUNTER_GROUP_FLAGS(core, offset, name, flags, \
-		enable, read) \
-	[KGSL_PERFCOUNTER_GROUP_##offset] = { core##_perfcounters_##name, \
-	ARRAY_SIZE(core##_perfcounters_##name), __stringify(name), flags, \
-	enable, read }
+/**
+ * adreno_invalid_countabless: Invalid countables that do not work properly
+ * @countables: List of unusable countables
+ * @num_countables: Number of unusable countables
+ */
+struct adreno_invalid_countables {
+	const unsigned int *countables;
+	int num_countables;
+};
 
-#define ADRENO_PERFCOUNTER_GROUP(core, offset, name, enable, read) \
-	ADRENO_PERFCOUNTER_GROUP_FLAGS(core, offset, name, 0, enable, read)
+#define ADRENO_PERFCOUNTER_GROUP_FLAGS(core, offset, name, flags) \
+	[KGSL_PERFCOUNTER_GROUP_##offset] = { core##_perfcounters_##name, \
+	ARRAY_SIZE(core##_perfcounters_##name), __stringify(name), flags }
+
+#define ADRENO_PERFCOUNTER_GROUP(core, offset, name) \
+	ADRENO_PERFCOUNTER_GROUP_FLAGS(core, offset, name, 0)
+
+#define ADRENO_POWER_COUNTER_GROUP(core, offset, name) \
+	[KGSL_PERFCOUNTER_GROUP_##offset##_PWR] = { core##_pwrcounters_##name, \
+	ARRAY_SIZE(core##_pwrcounters_##name), __stringify(name##_pwr), 0}
+
+#define ADRENO_PERFCOUNTER_INVALID_COUNTABLE(name, off) \
+	[KGSL_PERFCOUNTER_GROUP_##off] = { name##_invalid_countables, \
+				ARRAY_SIZE(name##_invalid_countables) }
 
 int adreno_perfcounter_query_group(struct adreno_device *adreno_dev,
 	unsigned int groupid, unsigned int __user *countables,
@@ -103,6 +114,8 @@ void adreno_perfcounter_restore(struct adreno_device *adreno_dev);
 void adreno_perfcounter_save(struct adreno_device *adreno_dev);
 
 void adreno_perfcounter_start(struct adreno_device *adreno_dev);
+
+void adreno_perfcounter_init(struct adreno_device *adreno_dev);
 
 int adreno_perfcounter_get_groupid(struct adreno_device *adreno_dev,
 					const char *name);

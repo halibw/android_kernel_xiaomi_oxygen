@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2012-2019, 2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2012-2021, The Linux Foundation. All rights reserved.
  */
 
 #include <linux/file.h>
@@ -69,7 +69,7 @@ static void kgsl_sync_fence_release(struct dma_fence *fence)
 }
 
 /* Called with ktimeline->lock held */
-static bool kgsl_sync_fence_has_signaled(struct dma_fence *fence)
+bool kgsl_sync_fence_has_signaled(struct dma_fence *fence)
 {
 	struct kgsl_sync_fence *kfence = (struct kgsl_sync_fence *)fence;
 	struct kgsl_sync_timeline *ktimeline = kfence->parent;
@@ -78,7 +78,7 @@ static bool kgsl_sync_fence_has_signaled(struct dma_fence *fence)
 	return (timestamp_cmp(ktimeline->last_timestamp, ts) >= 0);
 }
 
-static bool kgsl_enable_signaling(struct dma_fence *fence)
+bool kgsl_enable_signaling(struct dma_fence *fence)
 {
 	return !kgsl_sync_fence_has_signaled(fence);
 }
@@ -323,8 +323,7 @@ int kgsl_sync_timeline_create(struct kgsl_context *context)
 	}
 
 	kref_init(&ktimeline->kref);
-	snprintf(ktimeline->name, sizeof(ktimeline->name),
-		"%s_%d-%.15s(%d)-%.15s(%d)",
+	ktimeline->name = kasprintf(GFP_KERNEL, "%s_%d-%.15s(%d)-%.15s(%d)",
 		context->device->name, context->id,
 		current->group_leader->comm, current->group_leader->pid,
 		current->comm, current->pid);
@@ -388,6 +387,7 @@ static void kgsl_sync_timeline_destroy(struct kref *kref)
 	struct kgsl_sync_timeline *ktimeline =
 		container_of(kref, struct kgsl_sync_timeline, kref);
 
+	kfree(ktimeline->name);
 	kfree(ktimeline);
 }
 

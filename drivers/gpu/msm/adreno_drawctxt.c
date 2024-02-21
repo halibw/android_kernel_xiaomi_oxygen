@@ -268,11 +268,11 @@ void adreno_drawctxt_invalidate(struct kgsl_device *device,
 	 * set the timestamp to the last value since the context is invalidated
 	 * and we want the pending events for this context to go away
 	 */
-	kgsl_sharedmem_writel(device->memstore,
+	kgsl_sharedmem_writel(device, &device->memstore,
 			KGSL_MEMSTORE_OFFSET(context->id, soptimestamp),
 			drawctxt->timestamp);
 
-	kgsl_sharedmem_writel(device->memstore,
+	kgsl_sharedmem_writel(device, &device->memstore,
 			KGSL_MEMSTORE_OFFSET(context->id, eoptimestamp),
 			drawctxt->timestamp);
 
@@ -295,7 +295,26 @@ void adreno_drawctxt_invalidate(struct kgsl_device *device,
 	wake_up_all(&drawctxt->timeout);
 }
 
+/*
+ * Set the priority of the context based on the flags passed into context
+ * create.  If the priority is not set in the flags, then the kernel can
+ * assign any priority it desires for the context.
+ */
 #define KGSL_CONTEXT_PRIORITY_MED	0x8
+
+static inline void _set_context_priority(struct adreno_context *drawctxt)
+{
+	/* If the priority is not set by user, set it for them */
+	if ((drawctxt->base.flags & KGSL_CONTEXT_PRIORITY_MASK) ==
+			KGSL_CONTEXT_PRIORITY_UNDEF)
+		drawctxt->base.flags |= (KGSL_CONTEXT_PRIORITY_MED <<
+				KGSL_CONTEXT_PRIORITY_SHIFT);
+
+	/* Store the context priority */
+	drawctxt->base.priority =
+		(drawctxt->base.flags & KGSL_CONTEXT_PRIORITY_MASK) >>
+		KGSL_CONTEXT_PRIORITY_SHIFT;
+}
 
 /**
  * adreno_drawctxt_create - create a new adreno draw context
@@ -311,7 +330,7 @@ adreno_drawctxt_create(struct kgsl_device_private *dev_priv,
 	struct adreno_context *drawctxt;
 	struct kgsl_device *device = dev_priv->device;
 	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
-	const struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
+	struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
 	int ret;
 	unsigned int local;
 
@@ -328,7 +347,8 @@ adreno_drawctxt_create(struct kgsl_device_private *dev_priv,
 		KGSL_CONTEXT_IFH_NOP |
 		KGSL_CONTEXT_SECURE |
 		KGSL_CONTEXT_PREEMPT_STYLE_MASK |
-		KGSL_CONTEXT_NO_SNAPSHOT);
+		KGSL_CONTEXT_NO_SNAPSHOT |
+		KGSL_CONTEXT_SPARSE);
 
 	/* Check for errors before trying to initialize */
 
@@ -369,16 +389,16 @@ adreno_drawctxt_create(struct kgsl_device_private *dev_priv,
 	init_waitqueue_head(&drawctxt->waiting);
 	init_waitqueue_head(&drawctxt->timeout);
 
-	/* If the priority is not set by user, set it for them */
-	if ((drawctxt->base.flags & KGSL_CONTEXT_PRIORITY_MASK) ==
-			KGSL_CONTEXT_PRIORITY_UNDEF)
-		drawctxt->base.flags |= (KGSL_CONTEXT_PRIORITY_MED <<
-				KGSL_CONTEXT_PRIORITY_SHIFT);
+	/* Set the context priority */
+	_set_context_priority(drawctxt);
+	/* set the context ringbuffer */
+	drawctxt->rb = adreno_ctx_get_rb(adreno_dev, drawctxt);
 
-	/* Store the context priority */
-	drawctxt->base.priority =
-		(drawctxt->base.flags & KGSL_CONTEXT_PRIORITY_MASK) >>
-		KGSL_CONTEXT_PRIORITY_SHIFT;
+	/*
+	 * Set up the plist node for the dispatcher.  Insert the node into the
+	 * drawctxt pending list based on priority.
+	 */
+	plist_node_init(&drawctxt->pending, drawctxt->base.priority);
 
 	/*
 	 * Now initialize the common part of the context. This allocates the
@@ -392,21 +412,16 @@ adreno_drawctxt_create(struct kgsl_device_private *dev_priv,
 		return ERR_PTR(ret);
 	}
 
-	kgsl_sharedmem_writel(device->memstore,
+	kgsl_sharedmem_writel(device, &device->memstore,
 			KGSL_MEMSTORE_OFFSET(drawctxt->base.id, soptimestamp),
 			0);
-	kgsl_sharedmem_writel(device->memstore,
+	kgsl_sharedmem_writel(device, &device->memstore,
 			KGSL_MEMSTORE_OFFSET(drawctxt->base.id, eoptimestamp),
 			0);
 
 	adreno_context_debugfs_init(ADRENO_DEVICE(device), drawctxt);
 
-	if (!test_bit(GMU_DISPATCH, &device->gmu_core.flags)) {
-		/* set the context ringbuffer */
-		drawctxt->rb = adreno_ctx_get_rb(adreno_dev, drawctxt);
-
-		INIT_LIST_HEAD(&drawctxt->active_node);
-	}
+	INIT_LIST_HEAD(&drawctxt->active_node);
 
 	if (gpudev->preemption_context_init) {
 		ret = gpudev->preemption_context_init(&drawctxt->base);
@@ -418,16 +433,68 @@ adreno_drawctxt_create(struct kgsl_device_private *dev_priv,
 
 	/* copy back whatever flags we dediced were valid */
 	*flags = drawctxt->base.flags;
-
 	return &drawctxt->base;
 }
 
-static void wait_for_timestamp_rb(struct kgsl_device *device,
-	struct adreno_context *drawctxt)
+/**
+ * adreno_drawctxt_sched() - Schedule a previously blocked context
+ * @device: pointer to a KGSL device
+ * @drawctxt: drawctxt to rechedule
+ *
+ * This function is called by the core when it knows that a previously blocked
+ * context has been unblocked.  The default adreno response is to reschedule the
+ * context on the dispatcher
+ */
+void adreno_drawctxt_sched(struct kgsl_device *device,
+		struct kgsl_context *context)
 {
-	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
-	struct kgsl_context *context = &drawctxt->base;
-	int ret;
+	adreno_dispatcher_queue_context(device, ADRENO_CONTEXT(context));
+}
+
+/**
+ * adreno_drawctxt_detach(): detach a context from the GPU
+ * @context: Generic KGSL context container for the context
+ *
+ */
+void adreno_drawctxt_detach(struct kgsl_context *context)
+{
+	struct kgsl_device *device;
+	struct adreno_device *adreno_dev;
+	struct adreno_gpudev *gpudev;
+	struct adreno_context *drawctxt;
+	struct adreno_ringbuffer *rb;
+	int ret, count, i;
+	struct kgsl_drawobj *list[ADRENO_CONTEXT_DRAWQUEUE_SIZE];
+
+	if (context == NULL)
+		return;
+
+	device = context->device;
+	adreno_dev = ADRENO_DEVICE(device);
+	gpudev = ADRENO_GPU_DEVICE(adreno_dev);
+	drawctxt = ADRENO_CONTEXT(context);
+	rb = drawctxt->rb;
+
+	spin_lock(&drawctxt->lock);
+
+	spin_lock(&adreno_dev->active_list_lock);
+	list_del_init(&drawctxt->active_node);
+	spin_unlock(&adreno_dev->active_list_lock);
+
+	count = drawctxt_detach_drawobjs(drawctxt, list);
+	spin_unlock(&drawctxt->lock);
+
+	for (i = 0; i < count; i++) {
+		/*
+		 * If the context is deteached while we are waiting for
+		 * the next command in GFT SKIP CMD, print the context
+		 * detached status here.
+		 */
+		adreno_fault_skipcmd_detached(adreno_dev, drawctxt, list[i]);
+		kgsl_drawobj_destroy(list[i]);
+	}
+
+	debugfs_remove_recursive(drawctxt->debug_root);
 
 	/*
 	 * internal_timestamp is set in adreno_ringbuffer_addcmds,
@@ -442,7 +509,7 @@ static void wait_for_timestamp_rb(struct kgsl_device *device,
 	 * commands to retire will be greater than 10s. 30s should be sufficient
 	 * time to wait for the commands even if a hang happens.
 	 */
-	ret = adreno_drawctxt_wait_rb(adreno_dev, &drawctxt->base,
+	ret = adreno_drawctxt_wait_rb(adreno_dev, context,
 		drawctxt->internal_timestamp, 30 * 1000);
 
 	/*
@@ -474,73 +541,20 @@ static void wait_for_timestamp_rb(struct kgsl_device *device,
 		return;
 	}
 
-	kgsl_sharedmem_writel(device->memstore,
+	kgsl_sharedmem_writel(device, &device->memstore,
 			KGSL_MEMSTORE_OFFSET(context->id, soptimestamp),
 			drawctxt->timestamp);
 
-	kgsl_sharedmem_writel(device->memstore,
+	kgsl_sharedmem_writel(device, &device->memstore,
 			KGSL_MEMSTORE_OFFSET(context->id, eoptimestamp),
 			drawctxt->timestamp);
 
 	adreno_profile_process_results(adreno_dev);
 
 	mutex_unlock(&device->mutex);
-}
 
-void adreno_drawctxt_detach(struct kgsl_context *context)
-{
-	struct kgsl_device *device;
-	struct adreno_device *adreno_dev;
-	const struct adreno_gpudev *gpudev;
-	struct adreno_context *drawctxt;
-	int count, i;
-	struct kgsl_drawobj *list[ADRENO_CONTEXT_DRAWQUEUE_SIZE];
-
-	if (context == NULL)
-		return;
-
-	device = context->device;
-	adreno_dev = ADRENO_DEVICE(device);
-	gpudev = ADRENO_GPU_DEVICE(adreno_dev);
-	drawctxt = ADRENO_CONTEXT(context);
-
-	spin_lock(&drawctxt->lock);
-
-	if (!test_bit(GMU_DISPATCH, &device->gmu_core.flags)) {
-		spin_lock(&adreno_dev->active_list_lock);
-		list_del_init(&drawctxt->active_node);
-		spin_unlock(&adreno_dev->active_list_lock);
-	}
-
-	count = drawctxt_detach_drawobjs(drawctxt, list);
-	spin_unlock(&drawctxt->lock);
-
-	for (i = 0; i < count; i++) {
-		/*
-		 * If the context is detached while we are waiting for
-		 * the next command in GFT SKIP CMD, print the context
-		 * detached status here.
-		 */
-		adreno_fault_skipcmd_detached(adreno_dev, drawctxt, list[i]);
-		kgsl_drawobj_destroy(list[i]);
-	}
-
-	debugfs_remove_recursive(drawctxt->debug_root);
-	/* The debugfs file has a reference, release it */
-	if (drawctxt->debug_root)
-		kgsl_context_put(context);
-
-	if (gpudev->context_detach)
-		gpudev->context_detach(drawctxt);
-	else
-		wait_for_timestamp_rb(device, drawctxt);
-
-	if (context->user_ctxt_record) {
-		gpumem_free_entry(context->user_ctxt_record);
-
-		/* Put the extra ref from gpumem_alloc_entry() */
-		kgsl_mem_entry_put(context->user_ctxt_record);
-	}
+	if (gpudev->preemption_context_destroy)
+		gpudev->preemption_context_destroy(context);
 
 	/* wake threads waiting to submit commands from this context */
 	wake_up_all(&drawctxt->waiting);

@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
+ * Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
  * Copyright (c) 2002,2007-2021, The Linux Foundation. All rights reserved.
  */
 
 #include <asm/cacheflush.h>
-#include <linux/of_platform.h>
 #include <linux/highmem.h>
 #include <linux/slab.h>
-#include <linux/random.h>
+#include <soc/qcom/scm.h>
+#include <soc/qcom/secure_buffer.h>
+#include <linux/shmem_fs.h>
+#include <linux/bitfield.h>
 
-#include "kgsl_device.h"
-#include "kgsl_pool.h"
+#include "kgsl_reclaim.h"
 #include "kgsl_sharedmem.h"
 
 /*
@@ -24,57 +26,89 @@ static bool sharedmem_noretry_flag;
 
 static DEFINE_MUTEX(kernel_map_global_lock);
 
-#define MEMTYPE(_type, _name) { \
-	.type = _type, \
-	.attr = { .name = _name, .mode = 0444 } \
+struct cp2_mem_chunks {
+	unsigned int chunk_list;
+	unsigned int chunk_list_size;
+	unsigned int chunk_size;
+} __attribute__ ((__packed__));
+
+struct cp2_lock_req {
+	struct cp2_mem_chunks chunks;
+	unsigned int mem_usage;
+	unsigned int lock;
+} __attribute__ ((__packed__));
+
+#define MEM_PROTECT_LOCK_ID2		0x0A
+#define MEM_PROTECT_LOCK_ID2_FLAT	0x11
+
+int kgsl_allocate_global(struct kgsl_device *device,
+	struct kgsl_memdesc *memdesc, uint64_t size, uint64_t flags,
+	unsigned int priv, const char *name)
+{
+	int ret;
+
+	kgsl_memdesc_init(device, memdesc, flags);
+	memdesc->priv |= priv;
+
+	if (((memdesc->priv & KGSL_MEMDESC_CONTIG) != 0) ||
+		(kgsl_mmu_get_mmutype(device) == KGSL_MMU_TYPE_NONE))
+		ret = kgsl_sharedmem_alloc_contig(device, memdesc,
+						(size_t) size);
+	else {
+		ret = kgsl_sharedmem_page_alloc_user(memdesc, (size_t) size);
+		if (ret == 0) {
+			if (kgsl_memdesc_map(memdesc) == NULL) {
+				kgsl_sharedmem_free(memdesc);
+				ret = -ENOMEM;
+			}
+		}
+	}
+
+	if (ret == 0)
+		kgsl_mmu_add_global(device, memdesc, name);
+
+	return ret;
 }
 
-struct kgsl_memtype {
-	unsigned int type;
-	struct attribute attr;
-};
-
-static const struct kgsl_memtype memtypes[] = {
-	MEMTYPE(KGSL_MEMTYPE_OBJECTANY, "any(0)"),
-	MEMTYPE(KGSL_MEMTYPE_FRAMEBUFFER, "framebuffer"),
-	MEMTYPE(KGSL_MEMTYPE_RENDERBUFFER, "renderbuffer"),
-	MEMTYPE(KGSL_MEMTYPE_ARRAYBUFFER, "arraybuffer"),
-	MEMTYPE(KGSL_MEMTYPE_ELEMENTARRAYBUFFER, "elementarraybuffer"),
-	MEMTYPE(KGSL_MEMTYPE_VERTEXARRAYBUFFER, "vertexarraybuffer"),
-	MEMTYPE(KGSL_MEMTYPE_TEXTURE, "texture"),
-	MEMTYPE(KGSL_MEMTYPE_SURFACE, "surface"),
-	MEMTYPE(KGSL_MEMTYPE_EGL_SURFACE, "egl_surface"),
-	MEMTYPE(KGSL_MEMTYPE_GL, "gl"),
-	MEMTYPE(KGSL_MEMTYPE_CL, "cl"),
-	MEMTYPE(KGSL_MEMTYPE_CL_BUFFER_MAP, "cl_buffer_map"),
-	MEMTYPE(KGSL_MEMTYPE_CL_BUFFER_NOMAP, "cl_buffer_nomap"),
-	MEMTYPE(KGSL_MEMTYPE_CL_IMAGE_MAP, "cl_image_map"),
-	MEMTYPE(KGSL_MEMTYPE_CL_IMAGE_NOMAP, "cl_image_nomap"),
-	MEMTYPE(KGSL_MEMTYPE_CL_KERNEL_STACK, "cl_kernel_stack"),
-	MEMTYPE(KGSL_MEMTYPE_COMMAND, "command"),
-	MEMTYPE(KGSL_MEMTYPE_2D, "2d"),
-	MEMTYPE(KGSL_MEMTYPE_EGL_IMAGE, "egl_image"),
-	MEMTYPE(KGSL_MEMTYPE_EGL_SHADOW, "egl_shadow"),
-	MEMTYPE(KGSL_MEMTYPE_MULTISAMPLE, "egl_multisample"),
-	MEMTYPE(KGSL_MEMTYPE_KERNEL, "kernel"),
-};
+void kgsl_free_global(struct kgsl_device *device,
+		struct kgsl_memdesc *memdesc)
+{
+	kgsl_mmu_remove_global(device, memdesc);
+	kgsl_sharedmem_free(memdesc);
+}
 
 /* An attribute for showing per-process memory statistics */
 struct kgsl_mem_entry_attribute {
-	struct attribute attr;
+	struct kgsl_process_attribute attr;
 	int memtype;
 	ssize_t (*show)(struct kgsl_process_private *priv,
 		int type, char *buf);
 };
+
+static inline struct kgsl_process_attribute *to_process_attr(
+		struct attribute *attr)
+{
+	return container_of(attr, struct kgsl_process_attribute, attr);
+}
 
 #define to_mem_entry_attr(a) \
 container_of(a, struct kgsl_mem_entry_attribute, attr)
 
 #define __MEM_ENTRY_ATTR(_type, _name, _show) \
 { \
-	.attr = { .name = __stringify(_name), .mode = 0444 }, \
+	.attr = __ATTR(_name, 0444, mem_entry_sysfs_show, NULL), \
 	.memtype = _type, \
 	.show = _show, \
+}
+
+static ssize_t mem_entry_sysfs_show(struct kobject *kobj,
+	struct kgsl_process_attribute *attr, char *buf)
+{
+	struct kgsl_mem_entry_attribute *pattr = to_mem_entry_attr(attr);
+	struct kgsl_process_private *priv =
+		container_of(kobj, struct kgsl_process_private, kobj);
+
+	return pattr->show(priv, pattr->memtype, buf);
 }
 
 /*
@@ -99,6 +133,8 @@ struct mem_entry_stats {
 	.max_attr = __MEM_ENTRY_ATTR(_type, _name##_max, \
 		mem_entry_max_show), \
 }
+
+static void kgsl_cma_unlock_secure(struct kgsl_memdesc *memdesc);
 
 static ssize_t
 imported_mem_show(struct kgsl_process_private *priv,
@@ -159,15 +195,15 @@ static ssize_t
 gpumem_mapped_show(struct kgsl_process_private *priv,
 				int type, char *buf)
 {
-	return scnprintf(buf, PAGE_SIZE, "%lld\n",
-			atomic64_read(&priv->gpumem_mapped));
+	return scnprintf(buf, PAGE_SIZE, "%ld\n",
+			atomic_long_read(&priv->gpumem_mapped));
 }
 
 static ssize_t
 gpumem_unmapped_show(struct kgsl_process_private *priv, int type, char *buf)
 {
-	u64 gpumem_total = atomic64_read(&priv->stats[type].cur);
-	u64 gpumem_mapped = atomic64_read(&priv->gpumem_mapped);
+	u64 gpumem_total = atomic_long_read(&priv->stats[type].cur);
+	u64 gpumem_mapped = atomic_long_read(&priv->gpumem_mapped);
 
 	if (gpumem_mapped > gpumem_total)
 		return -EIO;
@@ -190,8 +226,8 @@ static struct kgsl_mem_entry_attribute debug_memstats[] = {
 static ssize_t
 mem_entry_show(struct kgsl_process_private *priv, int type, char *buf)
 {
-	return scnprintf(buf, PAGE_SIZE, "%lld\n",
-			atomic64_read(&priv->stats[type].cur));
+	return scnprintf(buf, PAGE_SIZE, "%ld\n",
+			atomic_long_read(&priv->stats[type].cur));
 }
 
 /**
@@ -205,87 +241,37 @@ mem_entry_max_show(struct kgsl_process_private *priv, int type, char *buf)
 	return scnprintf(buf, PAGE_SIZE, "%llu\n", priv->stats[type].max);
 }
 
-static ssize_t mem_entry_sysfs_show(struct kobject *kobj,
+static ssize_t process_sysfs_show(struct kobject *kobj,
 	struct attribute *attr, char *buf)
 {
-	struct kgsl_mem_entry_attribute *pattr = to_mem_entry_attr(attr);
-	struct kgsl_process_private *priv;
-	ssize_t ret;
+	struct kgsl_process_attribute *pattr = to_process_attr(attr);
 
-	/*
-	 * sysfs_remove_file waits for reads to complete before the node is
-	 * deleted and process private is freed only once kobj is released.
-	 * This implies that priv will not be freed until this function
-	 * completes, and no further locking is needed.
-	 */
-	priv = kobj ? container_of(kobj, struct kgsl_process_private, kobj) :
-			NULL;
-
-	if (priv && pattr->show)
-		ret = pattr->show(priv, pattr->memtype, buf);
-	else
-		ret = -EIO;
-
-	return ret;
+	return pattr->show(kobj, pattr, buf);
 }
 
-static ssize_t memtype_sysfs_show(struct kobject *kobj,
-	struct attribute *attr, char *buf)
+static ssize_t process_sysfs_store(struct kobject *kobj,
+	struct attribute *attr, const char *buf, size_t count)
 {
-	struct kgsl_process_private *priv;
-	struct kgsl_memtype *memtype;
-	struct kgsl_mem_entry *entry;
-	u64 size = 0;
-	int id = 0;
+	struct kgsl_process_attribute *pattr = to_process_attr(attr);
 
-	priv = container_of(kobj, struct kgsl_process_private, kobj_memtype);
-	memtype = container_of(attr, struct kgsl_memtype, attr);
-
-	spin_lock(&priv->mem_lock);
-	for (entry = idr_get_next(&priv->mem_idr, &id); entry;
-		id++, entry = idr_get_next(&priv->mem_idr, &id)) {
-		struct kgsl_memdesc *memdesc;
-		unsigned int type;
-
-		if (kgsl_mem_entry_get(entry) == 0)
-			continue;
-		spin_unlock(&priv->mem_lock);
-
-		memdesc = &entry->memdesc;
-		type = MEMFLAGS(memdesc->flags, KGSL_MEMTYPE_MASK,
-				KGSL_MEMTYPE_SHIFT);
-
-		if (type == memtype->type)
-			size += memdesc->size;
-
-		kgsl_mem_entry_put_deferred(entry);
-		spin_lock(&priv->mem_lock);
-	}
-	spin_unlock(&priv->mem_lock);
-
-	return scnprintf(buf, PAGE_SIZE, "%llu\n", size);
+	if (pattr->store)
+		return pattr->store(kobj, pattr, buf, count);
+	return -EIO;
 }
 
 /* Dummy release function - we have nothing to do here */
-static void mem_entry_release(struct kobject *kobj)
+static void process_sysfs_release(struct kobject *kobj)
 {
 }
 
-static const struct sysfs_ops mem_entry_sysfs_ops = {
-	.show = mem_entry_sysfs_show,
+static const struct sysfs_ops process_sysfs_ops = {
+	.show = process_sysfs_show,
+	.store = process_sysfs_store,
 };
 
-static struct kobj_type ktype_mem_entry = {
-	.sysfs_ops = &mem_entry_sysfs_ops,
-	.release = &mem_entry_release,
-};
-
-static const struct sysfs_ops memtype_sysfs_ops = {
-	.show = memtype_sysfs_show,
-};
-
-static struct kobj_type ktype_memtype = {
-	.sysfs_ops = &memtype_sysfs_ops,
+static struct kobj_type process_ktype = {
+	.sysfs_ops = &process_sysfs_ops,
+	.release = &process_sysfs_release,
 };
 
 static struct mem_entry_stats mem_stats[] = {
@@ -296,22 +282,15 @@ static struct mem_entry_stats mem_stats[] = {
 #endif
 };
 
+static struct device_attribute dev_attr_max_reclaim_limit = {
+	.attr = { .name = "max_reclaim_limit", .mode = 0644 },
+	.show = kgsl_proc_max_reclaim_limit_show,
+	.store = kgsl_proc_max_reclaim_limit_store,
+};
+
 void
 kgsl_process_uninit_sysfs(struct kgsl_process_private *private)
 {
-	int i;
-
-	for (i = 0; i < ARRAY_SIZE(mem_stats); i++) {
-		sysfs_remove_file(&private->kobj, &mem_stats[i].attr.attr);
-		sysfs_remove_file(&private->kobj,
-			&mem_stats[i].max_attr.attr);
-	}
-
-
-	for (i = 0; i < ARRAY_SIZE(memtypes); i++)
-		sysfs_remove_file(&private->kobj_memtype, &memtypes[i].attr);
-
-	kobject_put(&private->kobj_memtype);
 	kobject_put(&private->kobj);
 }
 
@@ -330,7 +309,7 @@ void kgsl_process_init_sysfs(struct kgsl_device *device,
 {
 	int i;
 
-	if (kobject_init_and_add(&private->kobj, &ktype_mem_entry,
+	if (kobject_init_and_add(&private->kobj, &process_ktype,
 		kgsl_driver.prockobj, "%d", pid_nr(private->pid))) {
 		dev_err(device->dev, "Unable to add sysfs for process %d\n",
 			pid_nr(private->pid));
@@ -341,9 +320,9 @@ void kgsl_process_init_sysfs(struct kgsl_device *device,
 		int ret;
 
 		ret = sysfs_create_file(&private->kobj,
-			&mem_stats[i].attr.attr);
+			&mem_stats[i].attr.attr.attr);
 		ret |= sysfs_create_file(&private->kobj,
-			&mem_stats[i].max_attr.attr);
+			&mem_stats[i].max_attr.attr.attr);
 
 		if (ret)
 			dev_err(device->dev,
@@ -353,25 +332,12 @@ void kgsl_process_init_sysfs(struct kgsl_device *device,
 
 	for (i = 0; i < ARRAY_SIZE(debug_memstats); i++) {
 		if (sysfs_create_file(&private->kobj,
-			&debug_memstats[i].attr))
+			&debug_memstats[i].attr.attr))
 			WARN(1, "Couldn't create sysfs file '%s'\n",
-				debug_memstats[i].attr.name);
+				debug_memstats[i].attr.attr.name);
 	}
 
-	if (kobject_init_and_add(&private->kobj_memtype, &ktype_memtype,
-		&private->kobj, "memtype")) {
-		dev_err(device->dev,
-				"Unable to add memtype sysfs for process %d\n",
-				pid_nr(private->pid));
-		return;
-	}
-
-	for (i = 0; i < ARRAY_SIZE(memtypes); i++) {
-		if (sysfs_create_file(&private->kobj_memtype,
-			&memtypes[i].attr))
-			WARN(1, "Couldn't create sysfs file '%s'\n",
-				memtypes[i].attr.name);
-	}
+	kgsl_reclaim_proc_sysfs_init(private);
 }
 
 static ssize_t memstat_show(struct device *dev,
@@ -450,6 +416,7 @@ static const struct attribute *drv_attr_list[] = {
 	&dev_attr_mapped.attr,
 	&dev_attr_mapped_max.attr,
 	&dev_attr_full_cache_threshold.attr,
+	&dev_attr_max_reclaim_limit.attr,
 	NULL,
 };
 
@@ -465,22 +432,101 @@ kgsl_sharedmem_init_sysfs(void)
 	return sysfs_create_files(&kgsl_driver.virtdev.kobj, drv_attr_list);
 }
 
-static vm_fault_t kgsl_paged_vmfault(struct kgsl_memdesc *memdesc,
+static int kgsl_cma_alloc_secure(struct kgsl_device *device,
+			struct kgsl_memdesc *memdesc, uint64_t size);
+
+static int kgsl_allocate_secure(struct kgsl_device *device,
+				struct kgsl_memdesc *memdesc,
+				uint64_t size)
+{
+	int ret;
+
+	if (MMU_FEATURE(&device->mmu, KGSL_MMU_HYP_SECURE_ALLOC))
+		ret = kgsl_sharedmem_page_alloc_user(memdesc, size);
+	else
+		ret = kgsl_cma_alloc_secure(device, memdesc, size);
+
+	return ret;
+}
+
+int kgsl_allocate_user(struct kgsl_device *device,
+		struct kgsl_memdesc *memdesc,
+		uint64_t size, uint64_t flags)
+{
+	int ret;
+
+	kgsl_memdesc_init(device, memdesc, flags);
+
+	if (kgsl_mmu_get_mmutype(device) == KGSL_MMU_TYPE_NONE)
+		ret = kgsl_sharedmem_alloc_contig(device, memdesc, size);
+	else if (flags & KGSL_MEMFLAGS_SECURE)
+		ret = kgsl_allocate_secure(device, memdesc, size);
+	else
+		ret = kgsl_sharedmem_page_alloc_user(memdesc, size);
+
+	return ret;
+}
+
+static int kgsl_page_alloc_vmfault(struct kgsl_memdesc *memdesc,
 				struct vm_area_struct *vma,
 				struct vm_fault *vmf)
 {
 	int pgoff;
-	unsigned int offset = vmf->address - vma->vm_start;
+	unsigned int offset;
+	struct page *page;
+	struct kgsl_process_private *priv =
+		((struct kgsl_mem_entry *)vma->vm_private_data)->priv;
+
+	offset = vmf->address - vma->vm_start;
 
 	if (offset >= memdesc->size)
 		return VM_FAULT_SIGBUS;
 
 	pgoff = offset >> PAGE_SHIFT;
 
-	return vmf_insert_page(vma, vmf->address, memdesc->pages[pgoff]);
+	spin_lock(&memdesc->lock);
+	if (memdesc->pages[pgoff]) {
+		page = memdesc->pages[pgoff];
+		get_page(page);
+	}
+	else {
+		/* We are here because page was reclaimed */
+		spin_unlock(&memdesc->lock);
+
+		page = shmem_read_mapping_page_gfp(
+			memdesc->shmem_filp->f_mapping, pgoff,
+			kgsl_gfp_mask(0));
+		if (IS_ERR(page))
+			return VM_FAULT_SIGBUS;
+		kgsl_flush_page(page);
+
+		spin_lock(&memdesc->lock);
+		/*
+		 * Update the pages array only if the page was
+		 * not already brought back.
+		 */
+		if (!memdesc->pages[pgoff]) {
+			memdesc->pages[pgoff] = page;
+			memdesc->reclaimed_page_count--;
+			atomic_dec(&priv->reclaimed_page_count);
+			get_page(page);
+		}
+	}
+	spin_unlock(&memdesc->lock);
+
+	vmf->page = page;
+
+	return 0;
 }
 
-static void kgsl_paged_unmap_kernel(struct kgsl_memdesc *memdesc)
+/*
+ * kgsl_page_alloc_unmap_kernel() - Unmap the memory in memdesc
+ *
+ * @memdesc: The memory descriptor which contains information about the memory
+ *
+ * Unmaps the memory mapped into kernel address space
+ */
+static void kgsl_page_alloc_unmap_kernel(struct kgsl_memdesc *memdesc)
 {
 	mutex_lock(&kernel_map_global_lock);
 	if (!memdesc->hostptr) {
@@ -499,18 +545,12 @@ done:
 	mutex_unlock(&kernel_map_global_lock);
 }
 
-#if IS_ENABLED(CONFIG_QCOM_SECURE_BUFFER)
-
-#include <soc/qcom/secure_buffer.h>
-
-static int lock_sgt(struct sg_table *sgt, u64 size)
+static int kgsl_lock_sgt(struct sg_table *sgt, u64 size)
 {
-	struct scatterlist *sg;
 	int dest_perms = PERM_READ | PERM_WRITE;
 	int source_vm = VMID_HLOS;
 	int dest_vm = VMID_CP_PIXEL;
 	int ret;
-	int i;
 
 	do {
 		ret = hyp_assign_table(sgt, &source_vm, 1, &dest_vm,
@@ -532,20 +572,15 @@ static int lock_sgt(struct sg_table *sgt, u64 size)
 		return ret;
 	}
 
-	/* Set private bit for each sg to indicate that its secured */
-	for_each_sg(sgt->sgl, sg, sgt->nents, i)
-		SetPagePrivate(sg_page(sg));
-
 	return 0;
 }
 
-static int unlock_sgt(struct sg_table *sgt)
+static int kgsl_unlock_sgt(struct sg_table *sgt)
 {
 	int dest_perms = PERM_READ | PERM_WRITE | PERM_EXEC;
 	int source_vm = VMID_CP_PIXEL;
 	int dest_vm = VMID_HLOS;
 	int ret;
-	struct sg_page_iter sg_iter;
 
 	do {
 		ret = hyp_assign_table(sgt, &source_vm, 1, &dest_vm,
@@ -555,13 +590,58 @@ static int unlock_sgt(struct sg_table *sgt)
 	if (ret)
 		return ret;
 
-	for_each_sg_page(sgt->sgl, &sg_iter, sgt->nents, 0)
-		ClearPagePrivate(sg_page_iter_page(&sg_iter));
 	return 0;
 }
-#endif
 
-static int kgsl_paged_map_kernel(struct kgsl_memdesc *memdesc)
+static void kgsl_page_alloc_free(struct kgsl_memdesc *memdesc)
+{
+	kgsl_page_alloc_unmap_kernel(memdesc);
+	/* we certainly do not expect the hostptr to still be mapped */
+	BUG_ON(memdesc->hostptr);
+
+	/* Secure buffers need to be unlocked before being freed */
+	if (memdesc->priv & KGSL_MEMDESC_TZ_LOCKED) {
+		int ret;
+
+		ret = kgsl_unlock_sgt(memdesc->sgt);
+		if (ret) {
+			/*
+			 * Unlock of the secure buffer failed. This buffer will
+			 * be stuck in secure side forever and is unrecoverable.
+			 * Give up on the buffer and don't return it to the
+			 * pool.
+			 */
+			pr_err("kgsl: secure buf unlock failed: gpuaddr: %llx size: %llx ret: %d\n",
+					memdesc->gpuaddr, memdesc->size, ret);
+			return;
+		}
+
+		atomic_long_sub(memdesc->size, &kgsl_driver.stats.secure);
+	} else {
+		atomic_long_sub(memdesc->size, &kgsl_driver.stats.page_alloc);
+	}
+
+	/* Free pages using the pages array for non secure paged memory */
+	if (memdesc->pages != NULL)
+		kgsl_free_pages(memdesc);
+	else
+		kgsl_free_pages_from_sgt(memdesc);
+
+	if (memdesc->shmem_filp) {
+		fput(memdesc->shmem_filp);
+		memdesc->shmem_filp = NULL;
+	}
+}
+
+/*
+ * kgsl_page_alloc_map_kernel - Map the memory in memdesc to kernel address
+ * space
+ *
+ * @memdesc - The memory descriptor which contains information about the memory
+ *
+ * Return: 0 on success else error code
+ */
+static int kgsl_page_alloc_map_kernel(struct kgsl_memdesc *memdesc)
 {
 	int ret = 0;
 
@@ -590,50 +670,155 @@ static int kgsl_paged_map_kernel(struct kgsl_memdesc *memdesc)
 	return ret;
 }
 
-static vm_fault_t kgsl_contiguous_vmfault(struct kgsl_memdesc *memdesc,
+static int kgsl_contiguous_vmfault(struct kgsl_memdesc *memdesc,
 				struct vm_area_struct *vma,
 				struct vm_fault *vmf)
 {
 	unsigned long offset, pfn;
+	int ret;
 
 	offset = ((unsigned long) vmf->address - vma->vm_start) >>
 		PAGE_SHIFT;
 
 	pfn = (memdesc->physaddr >> PAGE_SHIFT) + offset;
-	return vmf_insert_pfn(vma, vmf->address, pfn);
+	ret = vmf_insert_pfn(vma, (unsigned long) vmf->address, pfn);
+
+	if (ret == -ENOMEM || ret == -EAGAIN)
+		return VM_FAULT_OOM;
+	else if (ret == -EFAULT)
+		return VM_FAULT_SIGBUS;
+
+	return VM_FAULT_NOPAGE;
 }
 
-static void _dma_cache_op(struct device *dev, struct page *page,
-		unsigned int op)
+static void kgsl_cma_coherent_free(struct kgsl_memdesc *memdesc)
 {
-	struct scatterlist sgl;
+	unsigned long attrs = 0;
 
-	sg_init_table(&sgl, 1);
-	sg_set_page(&sgl, page, PAGE_SIZE, 0);
-	sg_dma_address(&sgl) = page_to_phys(page);
+	if (memdesc->hostptr) {
+		if (memdesc->priv & KGSL_MEMDESC_SECURE) {
+			atomic_long_sub(memdesc->size,
+				&kgsl_driver.stats.secure);
 
-	switch (op) {
+			kgsl_cma_unlock_secure(memdesc);
+			attrs = memdesc->attrs;
+		} else
+			atomic_long_sub(memdesc->size,
+				&kgsl_driver.stats.coherent);
+
+		mod_node_page_state(page_pgdat(phys_to_page(memdesc->physaddr)),
+			NR_UNRECLAIMABLE_PAGES, -(memdesc->size >> PAGE_SHIFT));
+
+		dma_free_attrs(memdesc->dev, (size_t) memdesc->size,
+			memdesc->hostptr, memdesc->physaddr, attrs);
+	}
+}
+
+/* Global */
+static struct kgsl_memdesc_ops kgsl_page_alloc_ops = {
+	.free = kgsl_page_alloc_free,
+	.vmflags = VM_DONTDUMP | VM_DONTEXPAND | VM_DONTCOPY,
+	.vmfault = kgsl_page_alloc_vmfault,
+	.map_kernel = kgsl_page_alloc_map_kernel,
+	.unmap_kernel = kgsl_page_alloc_unmap_kernel,
+};
+
+/* CMA ops - used during NOMMU mode */
+static struct kgsl_memdesc_ops kgsl_cma_ops = {
+	.free = kgsl_cma_coherent_free,
+	.vmflags = VM_DONTDUMP | VM_PFNMAP | VM_DONTEXPAND | VM_DONTCOPY,
+	.vmfault = kgsl_contiguous_vmfault,
+};
+
+#ifdef CONFIG_ARM64
+/*
+ * For security reasons, ARMv8 doesn't allow invalidate only on read-only
+ * mapping. It would be performance prohibitive to read the permissions on
+ * the buffer before the operation. Every use case that we have found does not
+ * assume that an invalidate operation is invalidate only, so we feel
+ * comfortable turning invalidates into flushes for these targets
+ */
+static inline unsigned int _fixup_cache_range_op(unsigned int op)
+{
+	if (op == KGSL_CACHE_OP_INV)
+		return KGSL_CACHE_OP_FLUSH;
+	return op;
+}
+#else
+static inline unsigned int _fixup_cache_range_op(unsigned int op)
+{
+	return op;
+}
+#endif
+
+static inline void _cache_op(unsigned int op,
+			const void *start, const void *end)
+{
+	/*
+	 * The dmac_xxx_range functions handle addresses and sizes that
+	 * are not aligned to the cacheline size correctly.
+	 */
+	switch (_fixup_cache_range_op(op)) {
 	case KGSL_CACHE_OP_FLUSH:
-		dma_sync_sg_for_device(dev, &sgl, 1, DMA_TO_DEVICE);
-		dma_sync_sg_for_device(dev, &sgl, 1, DMA_FROM_DEVICE);
+		dmac_flush_range(start, end);
 		break;
 	case KGSL_CACHE_OP_CLEAN:
-		dma_sync_sg_for_device(dev, &sgl, 1, DMA_TO_DEVICE);
+		dmac_clean_range(start, end);
 		break;
 	case KGSL_CACHE_OP_INV:
-		dma_sync_sg_for_device(dev, &sgl, 1, DMA_FROM_DEVICE);
+		dmac_inv_range(start, end);
 		break;
 	}
+}
+
+static int kgsl_do_cache_op(struct page *page, void *addr,
+		uint64_t offset, uint64_t size, unsigned int op)
+{
+	if (page != NULL) {
+		unsigned long pfn = page_to_pfn(page) + offset / PAGE_SIZE;
+		/*
+		 *  page_address() returns the kernel virtual address of page.
+		 *  For high memory kernel virtual address exists only if page
+		 *  has been mapped. So use a version of kmap rather than
+		 *  page_address() for high memory.
+		 */
+		if (PageHighMem(page)) {
+			offset &= ~PAGE_MASK;
+
+			do {
+				unsigned int len = size;
+
+				if (len + offset > PAGE_SIZE)
+					len = PAGE_SIZE - offset;
+
+				page = pfn_to_page(pfn++);
+				addr = kmap_atomic(page);
+				_cache_op(op, addr + offset,
+						addr + offset + len);
+				kunmap_atomic(addr);
+
+				size -= len;
+				offset = 0;
+			} while (size);
+
+			return 0;
+		}
+
+		addr = page_address(page);
+	}
+
+	_cache_op(op, addr + offset, addr + offset + (size_t) size);
+	return 0;
 }
 
 int kgsl_cache_range_op(struct kgsl_memdesc *memdesc, uint64_t offset,
 		uint64_t size, unsigned int op)
 {
+	void *addr = NULL;
 	struct sg_table *sgt = NULL;
-	struct sg_page_iter sg_iter;
-
-	if (memdesc->flags & KGSL_MEMFLAGS_IOCOHERENT)
-		return 0;
+	struct scatterlist *sg;
+	unsigned int i, pos = 0;
+	int ret = 0;
 
 	if (size == 0 || size > UINT_MAX)
 		return -EINVAL;
@@ -646,35 +831,62 @@ int kgsl_cache_range_op(struct kgsl_memdesc *memdesc, uint64_t offset,
 	if (offset + size > memdesc->size)
 		return -ERANGE;
 
+	if (memdesc->hostptr) {
+		addr = memdesc->hostptr;
+		/* Make sure the offset + size do not overflow the address */
+		if (addr + ((size_t) offset + (size_t) size) < addr)
+			return -ERANGE;
+
+		ret = kgsl_do_cache_op(NULL, addr, offset, size, op);
+		return ret;
+	}
+
+	/*
+	 * If the buffer is not to mapped to kernel, perform cache
+	 * operations after mapping to kernel.
+	 */
 	if (memdesc->sgt != NULL)
 		sgt = memdesc->sgt;
 	else {
 		if (memdesc->pages == NULL)
-			return  0;
+			return ret;
 
 		sgt = kgsl_alloc_sgt_from_pages(memdesc);
 		if (IS_ERR(sgt))
 			return PTR_ERR(sgt);
 	}
 
-	size += offset & PAGE_MASK;
-	offset &= ~PAGE_MASK;
+	for_each_sg(sgt->sgl, sg, sgt->nents, i) {
+		uint64_t sg_offset, sg_left;
 
-	for_each_sg_page(sgt->sgl, &sg_iter, PAGE_ALIGN(size) >> PAGE_SHIFT,
-			offset >> PAGE_SHIFT)
-		_dma_cache_op(memdesc->dev, sg_page_iter_page(&sg_iter), op);
+		if (offset >= (pos + sg->length)) {
+			pos += sg->length;
+			continue;
+		}
+		sg_offset = offset > pos ? offset - pos : 0;
+		sg_left = (sg->length - sg_offset > size) ? size :
+					sg->length - sg_offset;
+		ret = kgsl_do_cache_op(sg_page(sg), NULL, sg_offset,
+							sg_left, op);
+		size -= sg_left;
+		if (size == 0)
+			break;
+		pos += sg->length;
+	}
 
 	if (memdesc->sgt == NULL)
 		kgsl_free_sgt(sgt);
 
-	return 0;
+	return ret;
 }
+EXPORT_SYMBOL(kgsl_cache_range_op);
 
 void kgsl_memdesc_init(struct kgsl_device *device,
 			struct kgsl_memdesc *memdesc, uint64_t flags)
 {
 	struct kgsl_mmu *mmu = &device->mmu;
 	unsigned int align;
+	u32 cachemode;
 
 	memset(memdesc, 0, sizeof(*memdesc));
 	/* Turn off SVM if the system doesn't support it */
@@ -686,13 +898,8 @@ void kgsl_memdesc_init(struct kgsl_device *device,
 		flags &= ~((uint64_t) KGSL_MEMFLAGS_USE_CPU_MAP);
 
 	/* Disable IO coherence if it is not supported on the chip */
-	if (!kgsl_mmu_has_feature(device, KGSL_MMU_IO_COHERENT)) {
+	if (!MMU_FEATURE(mmu, KGSL_MMU_IO_COHERENT))
 		flags &= ~((uint64_t) KGSL_MEMFLAGS_IOCOHERENT);
-
-		WARN_ONCE(IS_ENABLED(CONFIG_QCOM_KGSL_IOCOHERENCY_DEFAULT),
-			"I/O coherency is not supported on this target\n");
-	} else if (IS_ENABLED(CONFIG_QCOM_KGSL_IOCOHERENCY_DEFAULT))
-		flags |= KGSL_MEMFLAGS_IOCOHERENT;
 
 	/*
 	 * We can't enable I/O coherency on uncached surfaces because of
@@ -700,43 +907,351 @@ void kgsl_memdesc_init(struct kgsl_device *device,
 	 * have stale data. This happens primarily due to the limitations
 	 * of dma caching APIs available on arm64
 	 */
-	if (!kgsl_cachemode_is_cached(flags))
+	cachemode = FIELD_GET(KGSL_CACHEMODE_MASK, flags);
+	if ((cachemode == KGSL_CACHEMODE_WRITECOMBINE ||
+		cachemode == KGSL_CACHEMODE_UNCACHED))
 		flags &= ~((u64) KGSL_MEMFLAGS_IOCOHERENT);
 
-	if (kgsl_mmu_has_feature(device, KGSL_MMU_NEED_GUARD_PAGE) ||
-		(flags & KGSL_MEMFLAGS_GUARD_PAGE))
+	if (MMU_FEATURE(mmu, KGSL_MMU_NEED_GUARD_PAGE))
 		memdesc->priv |= KGSL_MEMDESC_GUARD_PAGE;
 
 	if (flags & KGSL_MEMFLAGS_SECURE)
 		memdesc->priv |= KGSL_MEMDESC_SECURE;
 
+	if (device->flags & KGSL_FLAG_USE_SHMEM)
+		memdesc->priv |= KGSL_MEMDESC_USE_SHMEM;
+
 	memdesc->flags = flags;
-	memdesc->dev = &device->pdev->dev;
+	memdesc->dev = device->dev->parent;
 
 	align = max_t(unsigned int,
 		(memdesc->flags & KGSL_MEMALIGN_MASK) >> KGSL_MEMALIGN_SHIFT,
 		ilog2(PAGE_SIZE));
 	kgsl_memdesc_set_align(memdesc, align);
-
 	spin_lock_init(&memdesc->lock);
+	spin_lock_init(&memdesc->gpuaddr_lock);
+}
+
+static int kgsl_shmem_alloc_page(struct page **pages,
+			struct file *shmem_filp, unsigned int page_off)
+{
+	struct page *page;
+
+	if (pages == NULL)
+		return -EINVAL;
+
+	page = shmem_read_mapping_page_gfp(shmem_filp->f_mapping, page_off,
+			kgsl_gfp_mask(0));
+	if (IS_ERR(page))
+		return PTR_ERR(page);
+
+	kgsl_zero_page(page, 0);
+
+	*pages = page;
+
+	return 1;
+}
+
+void kgsl_shmem_free_pages(struct kgsl_memdesc *memdesc)
+{
+	int i;
+
+	for (i = 0; i < memdesc->page_count; i++)
+		if (memdesc->pages[i])
+			put_page(memdesc->pages[i]);
+}
+
+static int kgsl_memdesc_file_setup(struct kgsl_memdesc *memdesc, uint64_t size)
+{
+	int ret;
+
+	if (memdesc->priv & KGSL_MEMDESC_USE_SHMEM) {
+		memdesc->shmem_filp = shmem_file_setup("kgsl-3d0", size,
+				VM_NORESERVE);
+		if (IS_ERR(memdesc->shmem_filp)) {
+			ret = PTR_ERR(memdesc->shmem_filp);
+			pr_err("kgsl: unable to setup shmem file err %d\n",
+					ret);
+			memdesc->shmem_filp = NULL;
+			return ret;
+		}
+		mapping_set_unevictable(memdesc->shmem_filp->f_mapping);
+	}
+
+	return 0;
+}
+
+static int kgsl_alloc_page(int *page_size, struct page **pages,
+			unsigned int pages_len, unsigned int *align,
+			struct kgsl_memdesc *memdesc, unsigned int page_off)
+{
+	if (memdesc->priv & KGSL_MEMDESC_USE_SHMEM)
+		return kgsl_shmem_alloc_page(pages, memdesc->shmem_filp,
+						page_off);
+
+	return kgsl_pool_alloc_page(page_size, pages, pages_len, align,
+					memdesc);
+}
+
+void kgsl_free_pages(struct kgsl_memdesc *memdesc)
+{
+	if (memdesc->priv & KGSL_MEMDESC_USE_SHMEM)
+		kgsl_shmem_free_pages(memdesc);
+	else
+		kgsl_pool_free_pages(memdesc->pages, memdesc->page_count);
+}
+
+static void kgsl_free_page(struct kgsl_memdesc *memdesc, struct page *p)
+{
+	if (memdesc->priv & KGSL_MEMDESC_USE_SHMEM)
+		put_page(p);
+	else
+		kgsl_pool_free_page(p);
+}
+
+void kgsl_free_pages_from_sgt(struct kgsl_memdesc *memdesc)
+{
+	int i;
+	struct scatterlist *sg;
+
+	for_each_sg(memdesc->sgt->sgl, sg, memdesc->sgt->nents, i) {
+		/*
+		 * sg_alloc_table_from_pages() will collapse any physically
+		 * adjacent pages into a single scatterlist entry. We cannot
+		 * just call __free_pages() on the entire set since we cannot
+		 * ensure that the size is a whole order. Instead, free each
+		 * page or compound page group individually.
+		 */
+		struct page *p = sg_page(sg), *next;
+		unsigned int count;
+		unsigned int j = 0;
+
+		while (j < (sg->length/PAGE_SIZE)) {
+			count = 1 << compound_order(p);
+			next = nth_page(p, count);
+			kgsl_free_page(memdesc, p);
+
+			p = next;
+			j += count;
+		}
+	}
+}
+
+int
+kgsl_sharedmem_page_alloc_user(struct kgsl_memdesc *memdesc,
+			uint64_t size)
+{
+	int ret = 0;
+	unsigned int j, page_size, len_alloc;
+	unsigned int pcount = 0;
+	size_t len;
+	unsigned int align;
+	bool memwq_flush_done = false;
+
+	static DEFINE_RATELIMIT_STATE(_rs,
+					DEFAULT_RATELIMIT_INTERVAL,
+					DEFAULT_RATELIMIT_BURST);
+
+	size = PAGE_ALIGN(size);
+	if (size == 0 || size > UINT_MAX)
+		return -EINVAL;
+
+	align = (memdesc->flags & KGSL_MEMALIGN_MASK) >> KGSL_MEMALIGN_SHIFT;
+
+	/*
+	 * As 1MB is the max supported page size, use the alignment
+	 * corresponding to 1MB page to make sure higher order pages
+	 * are used if possible for a given memory size. Also, we
+	 * don't need to update alignment in memdesc flags in case
+	 * higher order page is used, as memdesc flags represent the
+	 * virtual alignment specified by the user which is anyways
+	 * getting satisfied.
+	 */
+	if (align < ilog2(SZ_1M))
+		align = ilog2(SZ_1M);
+
+	page_size = kgsl_get_page_size(size, align, memdesc);
+
+	/*
+	 * The alignment cannot be less than the intended page size - it can be
+	 * larger however to accommodate hardware quirks
+	 */
+
+	if (align < ilog2(page_size)) {
+		kgsl_memdesc_set_align(memdesc, ilog2(page_size));
+		align = ilog2(page_size);
+	}
+
+	/*
+	 * There needs to be enough room in the page array to be able to
+	 * service the allocation entirely with PAGE_SIZE sized chunks
+	 */
+
+	len_alloc = PAGE_ALIGN(size) >> PAGE_SHIFT;
+
+	memdesc->ops = &kgsl_page_alloc_ops;
+
+	/*
+	 * Allocate space to store the list of pages. This is an array of
+	 * pointers so we can track 1024 pages per page of allocation.
+	 * Keep this array around for non global non secure buffers that
+	 * are allocated by kgsl. This helps with improving the vm fault
+	 * routine by finding the faulted page in constant time.
+	 */
+
+	memdesc->pages = kvcalloc(len_alloc, sizeof(*memdesc->pages),
+		GFP_KERNEL);
+	memdesc->page_count = 0;
+	memdesc->size = 0;
+
+	if (memdesc->pages == NULL) {
+		ret = -ENOMEM;
+		goto done;
+	}
+
+	len = size;
+
+	ret = kgsl_memdesc_file_setup(memdesc, size);
+	if (ret)
+		goto done;
+
+	while (len > 0) {
+		int page_count;
+
+		page_count = kgsl_alloc_page(&page_size,
+					memdesc->pages + pcount,
+					len_alloc - pcount,
+					&align, memdesc, pcount);
+		if (page_count <= 0) {
+			if (page_count == -EAGAIN)
+				continue;
+
+			/* if OoM, retry once after flushing mem_wq */
+			if (page_count == -ENOMEM && !memwq_flush_done) {
+				flush_workqueue(kgsl_driver.mem_workqueue);
+				memwq_flush_done = true;
+				continue;
+			}
+
+			/*
+			 * Update sglen and memdesc size,as requested allocation
+			 * not served fully. So that they can be correctly freed
+			 * in kgsl_sharedmem_free().
+			 */
+			memdesc->size = (size - len);
+
+			if (!sharedmem_noretry_flag && __ratelimit(&_rs))
+				pr_err(
+					"kgsl: out of memory: only allocated %lldKB of %lldKB requested\n",
+					(size - len) >> 10, size >> 10);
+
+			ret = -ENOMEM;
+			goto done;
+		}
+
+		pcount += page_count;
+		len -= page_size;
+		memdesc->size += page_size;
+		memdesc->page_count += page_count;
+
+		/* Get the needed page size for the next iteration */
+		page_size = kgsl_get_page_size(len, align, memdesc);
+	}
+
+	/* Call to the hypervisor to lock any secure buffer allocations */
+	if (memdesc->flags & KGSL_MEMFLAGS_SECURE) {
+		memdesc->sgt = kmalloc(sizeof(struct sg_table), GFP_KERNEL);
+		if (memdesc->sgt == NULL) {
+			ret = -ENOMEM;
+			goto done;
+		}
+
+		ret = sg_alloc_table_from_pages(memdesc->sgt, memdesc->pages,
+			memdesc->page_count, 0, memdesc->size, GFP_KERNEL);
+		if (ret) {
+			kfree(memdesc->sgt);
+			goto done;
+		}
+
+		ret = kgsl_lock_sgt(memdesc->sgt, memdesc->size);
+		if (ret) {
+			sg_free_table(memdesc->sgt);
+			kfree(memdesc->sgt);
+			memdesc->sgt = NULL;
+
+			if (ret == -EADDRNOTAVAIL) {
+				kvfree(memdesc->pages);
+				memset(memdesc, 0, sizeof(*memdesc));
+				return ret;
+			}
+
+			goto done;
+		}
+
+		memdesc->priv |= KGSL_MEMDESC_TZ_LOCKED;
+
+		/* Record statistics */
+		KGSL_STATS_ADD(memdesc->size, &kgsl_driver.stats.secure,
+			&kgsl_driver.stats.secure_max);
+
+		/*
+		 * We don't need the array for secure buffers because they are
+		 * not mapped to CPU
+		 */
+		kvfree(memdesc->pages);
+		memdesc->pages = NULL;
+		memdesc->page_count = 0;
+
+		/* Don't map and zero the locked secure buffer */
+		goto done;
+	}
+
+	KGSL_STATS_ADD(memdesc->size, &kgsl_driver.stats.page_alloc,
+		&kgsl_driver.stats.page_alloc_max);
+
+done:
+	if (ret) {
+		if (memdesc->pages) {
+			unsigned int count = 1;
+
+			for (j = 0; j < pcount; j += count) {
+				count = 1 << compound_order(memdesc->pages[j]);
+				kgsl_free_page(memdesc, memdesc->pages[j]);
+			}
+		}
+
+		kvfree(memdesc->pages);
+		if (memdesc->shmem_filp)
+			fput(memdesc->shmem_filp);
+		memset(memdesc, 0, sizeof(*memdesc));
+	}
+
+	return ret;
 }
 
 void kgsl_sharedmem_free(struct kgsl_memdesc *memdesc)
 {
-	if (!memdesc || !memdesc->size)
+	if (memdesc == NULL || memdesc->size == 0)
 		return;
 
 	/* Make sure the memory object has been unmapped */
 	kgsl_mmu_put_gpuaddr(memdesc);
 
-	/* Assume if no operations were specified something went bad early */
-	if (!memdesc->ops || !memdesc->ops->free)
-		return;
+	if (memdesc->ops && memdesc->ops->free)
+		memdesc->ops->free(memdesc);
 
-	memdesc->ops->free(memdesc);
+	if (memdesc->sgt) {
+		sg_free_table(memdesc->sgt);
+		kfree(memdesc->sgt);
+		memdesc->sgt = NULL;
+	}
+
+	memdesc->page_count = 0;
+	kvfree(memdesc->pages);
+	memdesc->pages = NULL;
 }
+EXPORT_SYMBOL(kgsl_sharedmem_free);
 
-#if IS_ENABLED(CONFIG_QCOM_SECURE_BUFFER)
 void kgsl_free_secure_page(struct page *page)
 {
 	struct sg_table sgt;
@@ -751,7 +1266,7 @@ void kgsl_free_secure_page(struct page *page)
 	sg_init_table(&sgl, 1);
 	sg_set_page(&sgl, page, PAGE_SIZE, 0);
 
-	unlock_sgt(&sgt);
+	kgsl_unlock_sgt(&sgt);
 	__free_page(page);
 }
 
@@ -773,7 +1288,7 @@ struct page *kgsl_alloc_secure_page(void)
 	sg_init_table(&sgl, 1);
 	sg_set_page(&sgl, page, PAGE_SIZE, 0);
 
-	status = lock_sgt(&sgt, PAGE_SIZE);
+	status = kgsl_lock_sgt(&sgt, PAGE_SIZE);
 	if (status) {
 		if (status == -EADDRNOTAVAIL)
 			return NULL;
@@ -783,16 +1298,6 @@ struct page *kgsl_alloc_secure_page(void)
 	}
 	return page;
 }
-#else
-void kgsl_free_secure_page(struct page *page)
-{
-}
-
-struct page *kgsl_alloc_secure_page(void)
-{
-	return NULL;
-}
-#endif
 
 int
 kgsl_sharedmem_readl(const struct kgsl_memdesc *memdesc,
@@ -822,27 +1327,38 @@ kgsl_sharedmem_readl(const struct kgsl_memdesc *memdesc,
 	*dst = *src;
 	return 0;
 }
+EXPORT_SYMBOL(kgsl_sharedmem_readl);
 
-void
-kgsl_sharedmem_writel(const struct kgsl_memdesc *memdesc,
+int
+kgsl_sharedmem_writel(struct kgsl_device *device,
+			const struct kgsl_memdesc *memdesc,
 			uint64_t offsetbytes,
 			uint32_t src)
 {
-	/* Quietly return if the memdesc isn't valid */
-	if (IS_ERR_OR_NULL(memdesc) || WARN_ON(!memdesc->hostptr))
-		return;
+	uint32_t *dst;
 
-	if (WARN_ON(!IS_ALIGNED(offsetbytes, sizeof(u32))))
-		return;
+	if (WARN_ON(memdesc == NULL || memdesc->hostptr == NULL))
+		return -EINVAL;
 
-	if (WARN_ON(offsetbytes > (memdesc->size - sizeof(u32))))
-		return;
+	WARN_ON(offsetbytes % sizeof(uint32_t) != 0);
+	if (offsetbytes % sizeof(uint32_t) != 0)
+		return -EINVAL;
 
-	*((u32 *) (memdesc->hostptr + offsetbytes)) = src;
+	WARN_ON(offsetbytes > (memdesc->size - sizeof(uint32_t)));
+	if (offsetbytes > (memdesc->size - sizeof(uint32_t)))
+		return -ERANGE;
+	dst = (uint32_t *)(memdesc->hostptr + offsetbytes);
+	*dst = src;
 
-	/* Make sure the write is posted before continuing */
+	/*
+	 * We are writing to shared memory between CPU and GPU.
+	 * Make sure write above is posted immediately
+	 */
 	wmb();
+
+	return 0;
 }
+EXPORT_SYMBOL(kgsl_sharedmem_writel);
 
 int
 kgsl_sharedmem_readq(const struct kgsl_memdesc *memdesc,
@@ -872,43 +1388,93 @@ kgsl_sharedmem_readq(const struct kgsl_memdesc *memdesc,
 	*dst = *src;
 	return 0;
 }
+EXPORT_SYMBOL(kgsl_sharedmem_readq);
 
-void
-kgsl_sharedmem_writeq(const struct kgsl_memdesc *memdesc,
+int
+kgsl_sharedmem_writeq(struct kgsl_device *device,
+			const struct kgsl_memdesc *memdesc,
 			uint64_t offsetbytes,
 			uint64_t src)
 {
-	/* Quietly return if the memdesc isn't valid */
-	if (IS_ERR_OR_NULL(memdesc) || WARN_ON(!memdesc->hostptr))
-		return;
+	uint64_t *dst;
 
-	if (WARN_ON(!IS_ALIGNED(offsetbytes, sizeof(u64))))
-		return;
+	if (WARN_ON(memdesc == NULL || memdesc->hostptr == NULL))
+		return -EINVAL;
 
-	if (WARN_ON(offsetbytes > (memdesc->size - sizeof(u64))))
-		return;
+	WARN_ON(offsetbytes % sizeof(uint32_t) != 0);
+	if (offsetbytes % sizeof(uint32_t) != 0)
+		return -EINVAL;
 
-	*((u64 *) (memdesc->hostptr + offsetbytes)) = src;
+	WARN_ON(offsetbytes > (memdesc->size - sizeof(uint32_t)));
+	if (offsetbytes > (memdesc->size - sizeof(uint32_t)))
+		return -ERANGE;
+	dst = (uint64_t *)(memdesc->hostptr + offsetbytes);
+	*dst = src;
 
-	/* Make sure the write is posted before continuing */
+	/*
+	 * We are writing to shared memory between CPU and GPU.
+	 * Make sure write above is posted immediately
+	 */
 	wmb();
+
+	return 0;
 }
+EXPORT_SYMBOL(kgsl_sharedmem_writeq);
+
+int
+kgsl_sharedmem_set(struct kgsl_device *device,
+		const struct kgsl_memdesc *memdesc, uint64_t offsetbytes,
+		unsigned int value, uint64_t sizebytes)
+{
+	if (WARN_ON(memdesc == NULL || memdesc->hostptr == NULL))
+		return -EINVAL;
+
+	if (WARN_ON(offsetbytes + sizebytes > memdesc->size))
+		return -EINVAL;
+
+	memset(memdesc->hostptr + offsetbytes, value, sizebytes);
+	return 0;
+}
+EXPORT_SYMBOL(kgsl_sharedmem_set);
+
+static const char * const memtype_str[] = {
+	[KGSL_MEMTYPE_OBJECTANY] = "any(0)",
+	[KGSL_MEMTYPE_FRAMEBUFFER] = "framebuffer",
+	[KGSL_MEMTYPE_RENDERBUFFER] = "renderbuffer",
+	[KGSL_MEMTYPE_ARRAYBUFFER] = "arraybuffer",
+	[KGSL_MEMTYPE_ELEMENTARRAYBUFFER] = "elementarraybuffer",
+	[KGSL_MEMTYPE_VERTEXARRAYBUFFER] = "vertexarraybuffer",
+	[KGSL_MEMTYPE_TEXTURE] = "texture",
+	[KGSL_MEMTYPE_SURFACE] = "surface",
+	[KGSL_MEMTYPE_EGL_SURFACE] = "egl_surface",
+	[KGSL_MEMTYPE_GL] = "gl",
+	[KGSL_MEMTYPE_CL] = "cl",
+	[KGSL_MEMTYPE_CL_BUFFER_MAP] = "cl_buffer_map",
+	[KGSL_MEMTYPE_CL_BUFFER_NOMAP] = "cl_buffer_nomap",
+	[KGSL_MEMTYPE_CL_IMAGE_MAP] = "cl_image_map",
+	[KGSL_MEMTYPE_CL_IMAGE_NOMAP] = "cl_image_nomap",
+	[KGSL_MEMTYPE_CL_KERNEL_STACK] = "cl_kernel_stack",
+	[KGSL_MEMTYPE_COMMAND] = "command",
+	[KGSL_MEMTYPE_2D] = "2d",
+	[KGSL_MEMTYPE_EGL_IMAGE] = "egl_image",
+	[KGSL_MEMTYPE_EGL_SHADOW] = "egl_shadow",
+	[KGSL_MEMTYPE_MULTISAMPLE] = "egl_multisample",
+	/* KGSL_MEMTYPE_KERNEL handled below, to avoid huge array */
+};
 
 void kgsl_get_memory_usage(char *name, size_t name_size, uint64_t memflags)
 {
 	unsigned int type = MEMFLAGS(memflags, KGSL_MEMTYPE_MASK,
 		KGSL_MEMTYPE_SHIFT);
-	int i;
 
-	for (i = 0; i < ARRAY_SIZE(memtypes); i++) {
-		if (memtypes[i].type == type) {
-			strlcpy(name, memtypes[i].attr.name, name_size);
-			return;
-		}
-	}
-
-	snprintf(name, name_size, "VK/others(%3d)", type);
+	if (type == KGSL_MEMTYPE_KERNEL)
+		strlcpy(name, "kernel", name_size);
+	else if (type < ARRAY_SIZE(memtype_str) && memtype_str[type] != NULL)
+		strlcpy(name, memtype_str[type], name_size);
+	else
+		snprintf(name, name_size, "VK/others(%3d)", type);
 }
+EXPORT_SYMBOL(kgsl_get_memory_usage);
 
 int kgsl_memdesc_sg_dma(struct kgsl_memdesc *memdesc,
 		phys_addr_t addr, u64 size)
@@ -931,540 +1497,170 @@ int kgsl_memdesc_sg_dma(struct kgsl_memdesc *memdesc,
 	return 0;
 }
 
-static void _kgsl_contiguous_free(struct kgsl_memdesc *memdesc)
+int kgsl_sharedmem_alloc_contig(struct kgsl_device *device,
+			struct kgsl_memdesc *memdesc, uint64_t size)
 {
-	dma_free_attrs(memdesc->dev, memdesc->size,
-			memdesc->hostptr, memdesc->physaddr,
-			memdesc->attrs);
+	int result = 0;
 
-	sg_free_table(memdesc->sgt);
-	kfree(memdesc->sgt);
+	size = PAGE_ALIGN(size);
+	if (size == 0 || size > SIZE_MAX)
+		return -EINVAL;
 
-	memdesc->sgt = NULL;
-}
+	memdesc->size = size;
+	memdesc->ops = &kgsl_cma_ops;
+	memdesc->dev = device->dev->parent;
 
-static void kgsl_contiguous_free(struct kgsl_memdesc *memdesc)
-{
-	if (!memdesc->hostptr)
-		return;
+	memdesc->hostptr = dma_alloc_attrs(memdesc->dev, (size_t) size,
+		&memdesc->physaddr, GFP_KERNEL, 0);
 
-	atomic_long_sub(memdesc->size, &kgsl_driver.stats.coherent);
+	if (memdesc->hostptr == NULL) {
+		result = -ENOMEM;
+		goto err;
+	}
 
-#ifdef CONFIG_MM_STAT_UNRECLAIMABLE_PAGES
+	result = kgsl_memdesc_sg_dma(memdesc, memdesc->physaddr, size);
+	if (result)
+		goto err;
+
+	/* Record statistics */
+
+	if (kgsl_mmu_get_mmutype(device) == KGSL_MMU_TYPE_NONE)
+		memdesc->gpuaddr = memdesc->physaddr;
+
+	KGSL_STATS_ADD(size, &kgsl_driver.stats.coherent,
+		&kgsl_driver.stats.coherent_max);
+
 	mod_node_page_state(page_pgdat(phys_to_page(memdesc->physaddr)),
-		NR_UNRECLAIMABLE_PAGES, -(memdesc->size >> PAGE_SHIFT));
-#endif
-
-	_kgsl_contiguous_free(memdesc);
-}
-
-#if IS_ENABLED(CONFIG_QCOM_SECURE_BUFFER)
-static void kgsl_free_secure_system_pages(struct kgsl_memdesc *memdesc)
-{
-	int i;
-	struct scatterlist *sg;
-	int ret = unlock_sgt(memdesc->sgt);
-	int order = get_order(PAGE_SIZE);
-
-	if (ret) {
-		/*
-		 * Unlock of the secure buffer failed. This buffer will
-		 * be stuck in secure side forever and is unrecoverable.
-		 * Give up on the buffer and don't return it to the
-		 * pool.
-		 */
-		pr_err("kgsl: secure buf unlock failed: gpuaddr: %llx size: %llx ret: %d\n",
-			memdesc->gpuaddr, memdesc->size, ret);
-		return;
-	}
-
-	atomic_long_sub(memdesc->size, &kgsl_driver.stats.secure);
-
-	for_each_sg(memdesc->sgt->sgl, sg, memdesc->sgt->nents, i) {
-		struct page *page = sg_page(sg);
-
-		__free_pages(page, order);
-#ifdef CONFIG_MM_STAT_UNRECLAIMABLE_PAGES
-		mod_node_page_state(page_pgdat(page), NR_UNRECLAIMABLE_PAGES,
-				-(1 << order));
-#endif
-	}
-
-	sg_free_table(memdesc->sgt);
-	kfree(memdesc->sgt);
-
-	memdesc->sgt = NULL;
-}
-
-static void kgsl_free_secure_pool_pages(struct kgsl_memdesc *memdesc)
-{
-	int ret = unlock_sgt(memdesc->sgt);
-
-	if (ret) {
-		/*
-		 * Unlock of the secure buffer failed. This buffer will
-		 * be stuck in secure side forever and is unrecoverable.
-		 * Give up on the buffer and don't return it to the
-		 * pool.
-		 */
-		pr_err("kgsl: secure buf unlock failed: gpuaddr: %llx size: %llx ret: %d\n",
-			memdesc->gpuaddr, memdesc->size, ret);
-		return;
-	}
-
-	atomic_long_sub(memdesc->size, &kgsl_driver.stats.secure);
-
-	kgsl_pool_free_sgt(memdesc->sgt);
-
-	sg_free_table(memdesc->sgt);
-	kfree(memdesc->sgt);
-
-	memdesc->sgt = NULL;
-}
-#endif
-
-static void kgsl_free_pool_pages(struct kgsl_memdesc *memdesc)
-{
-	kgsl_paged_unmap_kernel(memdesc);
-	WARN_ON(memdesc->hostptr);
-
-	atomic_long_sub(memdesc->size, &kgsl_driver.stats.page_alloc);
-
-	kgsl_pool_free_pages(memdesc->pages, memdesc->page_count);
-
-	memdesc->page_count = 0;
-	kvfree(memdesc->pages);
-
-	memdesc->pages = NULL;
-}
-
-static void kgsl_free_system_pages(struct kgsl_memdesc *memdesc)
-{
-	int i, order = get_order(PAGE_SIZE);
-
-	kgsl_paged_unmap_kernel(memdesc);
-	WARN_ON(memdesc->hostptr);
-
-	atomic_long_sub(memdesc->size, &kgsl_driver.stats.page_alloc);
-
-	for (i = 0; i < memdesc->page_count; i++) {
-		__free_pages(memdesc->pages[i], order);
-#ifdef CONFIG_MM_STAT_UNRECLAIMABLE_PAGES
-		mod_node_page_state(page_pgdat(memdesc->pages[i]),
-				NR_UNRECLAIMABLE_PAGES, -(1 << order));
-#endif
-	}
-
-	memdesc->page_count = 0;
-	kvfree(memdesc->pages);
-	memdesc->pages = NULL;
-}
-
-static const struct kgsl_memdesc_ops kgsl_contiguous_ops = {
-	.free = kgsl_contiguous_free,
-	.vmflags = VM_DONTDUMP | VM_PFNMAP | VM_DONTEXPAND | VM_DONTCOPY,
-	.vmfault = kgsl_contiguous_vmfault,
-};
-
-#if IS_ENABLED(CONFIG_QCOM_SECURE_BUFFER)
-static const struct kgsl_memdesc_ops kgsl_secure_system_ops = {
-	.free = kgsl_free_secure_system_pages,
-	/* FIXME: Make sure vmflags / vmfault does the right thing here */
-};
-
-static const struct kgsl_memdesc_ops kgsl_secure_pool_ops = {
-	.free = kgsl_free_secure_pool_pages,
-	/* FIXME: Make sure vmflags / vmfault does the right thing here */
-};
-#endif
-
-static const struct kgsl_memdesc_ops kgsl_pool_ops = {
-	.free = kgsl_free_pool_pages,
-	.vmflags = VM_DONTDUMP | VM_DONTEXPAND | VM_DONTCOPY | VM_MIXEDMAP,
-	.vmfault = kgsl_paged_vmfault,
-	.map_kernel = kgsl_paged_map_kernel,
-	.unmap_kernel = kgsl_paged_unmap_kernel,
-};
-
-static const struct kgsl_memdesc_ops kgsl_system_ops = {
-	.free = kgsl_free_system_pages,
-	.vmflags = VM_DONTDUMP | VM_DONTEXPAND | VM_DONTCOPY | VM_MIXEDMAP,
-	.vmfault = kgsl_paged_vmfault,
-	.map_kernel = kgsl_paged_map_kernel,
-	.unmap_kernel = kgsl_paged_unmap_kernel,
-};
-
-static int kgsl_system_alloc_pages(u64 size, struct page ***pages,
-		struct device *dev)
-{
-	struct scatterlist sg;
-	struct page **local;
-	int i, npages = size >> PAGE_SHIFT;
-	int order = get_order(PAGE_SIZE);
-
-	local = kvcalloc(npages, sizeof(*pages), GFP_KERNEL);
-	if (!local)
-		return -ENOMEM;
-
-	for (i = 0; i < npages; i++) {
-		gfp_t gfp = __GFP_ZERO | __GFP_HIGHMEM |
-			GFP_KERNEL | __GFP_NORETRY;
-
-		local[i] = alloc_pages(gfp, get_order(PAGE_SIZE));
-		if (!local[i]) {
-			for (i = i - 1; i >= 0; i--) {
-#ifdef CONFIG_MM_STAT_UNRECLAIMABLE_PAGES
-				mod_node_page_state(page_pgdat(local[i]),
-					NR_UNRECLAIMABLE_PAGES, -(1 << order));
-#endif
-				__free_pages(local[i], order);
-			}
-			kvfree(local);
-			return -ENOMEM;
-		}
-
-		/* Make sure the cache is clean */
-		sg_init_table(&sg, 1);
-		sg_set_page(&sg, local[i], PAGE_SIZE, 0);
-		sg_dma_address(&sg) = page_to_phys(local[i]);
-
-		dma_sync_sg_for_device(dev, &sg, 1, DMA_BIDIRECTIONAL);
-#ifdef CONFIG_MM_STAT_UNRECLAIMABLE_PAGES
-		mod_node_page_state(page_pgdat(local[i]), NR_UNRECLAIMABLE_PAGES,
-				(1 << order));
-#endif
-	}
-
-	*pages = local;
-	return npages;
-}
-
-#if IS_ENABLED(CONFIG_QCOM_SECURE_BUFFER)
-static int kgsl_alloc_secure_pages(struct kgsl_device *device,
-		struct kgsl_memdesc *memdesc, u64 size, u64 flags, u32 priv)
-{
-	struct page **pages;
-	int count;
-	struct sg_table *sgt;
-	int ret;
-
-	size = PAGE_ALIGN(size);
-
-	if (!size || size > UINT_MAX)
-		return -EINVAL;
-
-	kgsl_memdesc_init(device, memdesc, flags);
-	memdesc->priv |= priv;
-
-	if (priv & KGSL_MEMDESC_SYSMEM) {
-		memdesc->ops = &kgsl_secure_system_ops;
-		count = kgsl_system_alloc_pages(size, &pages, device->dev);
-	} else {
-		memdesc->ops = &kgsl_secure_pool_ops;
-		count = kgsl_pool_alloc_pages(size, &pages, device->dev);
-	}
-
-	if (count < 0)
-		return count;
-
-	sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
-	if (!sgt) {
-		kgsl_pool_free_pages(pages, count);
-		kvfree(pages);
-		return -ENOMEM;
-	}
-
-	ret = sg_alloc_table_from_pages(sgt, pages, count, 0, size, GFP_KERNEL);
-	if (ret) {
-		kfree(sgt);
-		kgsl_pool_free_pages(pages, count);
-		kvfree(pages);
-		return ret;
-	}
-
-	/* Now that we've moved to a sg table don't need the pages anymore */
-	kvfree(pages);
-
-	ret = lock_sgt(sgt, size);
-	if (ret) {
-		if (ret != -EADDRNOTAVAIL)
-			kgsl_pool_free_sgt(sgt);
-		sg_free_table(sgt);
-		kfree(sgt);
-		return ret;
-	}
-
-	memdesc->sgt = sgt;
-	memdesc->size = size;
-
-	KGSL_STATS_ADD(size, &kgsl_driver.stats.secure,
-		&kgsl_driver.stats.secure_max);
-
-	return 0;
-}
-#endif
-
-static int kgsl_alloc_pages(struct kgsl_device *device,
-		struct kgsl_memdesc *memdesc, u64 size, u64 flags, u32 priv)
-{
-	struct page **pages;
-	int count;
-
-	size = PAGE_ALIGN(size);
-
-	if (!size || size > UINT_MAX)
-		return -EINVAL;
-
-	kgsl_memdesc_init(device, memdesc, flags);
-	memdesc->priv |= priv;
-
-	if (priv & KGSL_MEMDESC_SYSMEM) {
-		memdesc->ops = &kgsl_system_ops;
-		count = kgsl_system_alloc_pages(size, &pages, device->dev);
-	} else {
-		memdesc->ops = &kgsl_pool_ops;
-		count = kgsl_pool_alloc_pages(size, &pages, device->dev);
-	}
-
-	if (count < 0)
-		return count;
-
-	memdesc->pages = pages;
-	memdesc->size = size;
-	memdesc->page_count = count;
-
-	KGSL_STATS_ADD(size, &kgsl_driver.stats.page_alloc,
-		&kgsl_driver.stats.page_alloc_max);
-
-	return 0;
-}
-
-static int _kgsl_alloc_contiguous(struct device *dev,
-		struct kgsl_memdesc *memdesc, u64 size, unsigned long attrs)
-{
-	int ret;
-	phys_addr_t phys;
-	void *ptr;
-
-	ptr = dma_alloc_attrs(dev, (size_t) size, &phys,
-		GFP_KERNEL, attrs);
-	if (!ptr)
-		return -ENOMEM;
-
-	memdesc->size = size;
-	memdesc->dev = dev;
-	memdesc->hostptr = ptr;
-	memdesc->physaddr = phys;
-	memdesc->gpuaddr = phys;
-	memdesc->attrs = attrs;
-
-	ret = kgsl_memdesc_sg_dma(memdesc, phys, size);
-	if (ret)
-		dma_free_attrs(dev, (size_t) size, ptr, phys, attrs);
-
-	return ret;
-}
-
-static int kgsl_alloc_contiguous(struct kgsl_device *device,
-		struct kgsl_memdesc *memdesc, u64 size, u64 flags, u32 priv)
-{
-	int ret;
-
-	size = PAGE_ALIGN(size);
-
-	if (!size || size > UINT_MAX)
-		return -EINVAL;
-
-	kgsl_memdesc_init(device, memdesc, flags);
-	memdesc->priv |= priv;
-
-	memdesc->ops = &kgsl_contiguous_ops;
-	ret = _kgsl_alloc_contiguous(&device->pdev->dev, memdesc, size, 0);
-
-	if (!ret) {
-		KGSL_STATS_ADD(size, &kgsl_driver.stats.coherent,
-			&kgsl_driver.stats.coherent_max);
-#ifdef CONFIG_MM_STAT_UNRECLAIMABLE_PAGES
-		mod_node_page_state(page_pgdat(phys_to_page(memdesc->physaddr)),
 			NR_UNRECLAIMABLE_PAGES, (size >> PAGE_SHIFT));
-#endif
-	}
+err:
+	if (result)
+		kgsl_sharedmem_free(memdesc);
 
-	return ret;
+	return result;
 }
+EXPORT_SYMBOL(kgsl_sharedmem_alloc_contig);
 
-#if IS_ENABLED(CONFIG_QCOM_SECURE_BUFFER)
-static int kgsl_allocate_secure(struct kgsl_device *device,
-		struct kgsl_memdesc *memdesc, u64 size, u64 flags, u32 priv)
+static int scm_lock_chunk(struct kgsl_memdesc *memdesc, int lock)
 {
-	return kgsl_alloc_secure_pages(device, memdesc, size, flags, priv);
-}
-#else
-static int kgsl_allocate_secure(struct kgsl_device *device,
-		struct kgsl_memdesc *memdesc, u64 size, u64 flags, u32 priv)
-{
-	return -ENODEV;
-}
-#endif
-
-int kgsl_allocate_user(struct kgsl_device *device, struct kgsl_memdesc *memdesc,
-		u64 size, u64 flags, u32 priv)
-{
-	if (device->mmu.type == KGSL_MMU_TYPE_NONE)
-		return kgsl_alloc_contiguous(device, memdesc, size, flags,
-			priv);
-	else if (flags & KGSL_MEMFLAGS_SECURE)
-		return kgsl_allocate_secure(device, memdesc, size, flags, priv);
-
-	return kgsl_alloc_pages(device, memdesc, size, flags, priv);
-}
-
-int kgsl_allocate_kernel(struct kgsl_device *device,
-		struct kgsl_memdesc *memdesc, u64 size, u64 flags, u32 priv)
-{
-	int ret;
-
-	ret = kgsl_allocate_user(device, memdesc, size, flags, priv);
-	if (ret)
-		return ret;
-
-	if (memdesc->ops->map_kernel) {
-		ret = memdesc->ops->map_kernel(memdesc);
-		if (ret) {
-			kgsl_sharedmem_free(memdesc);
-			return ret;
-		}
-	}
-
-	return 0;
-}
-
-struct kgsl_memdesc *kgsl_allocate_global_fixed(struct kgsl_device *device,
-		const char *resource, const char *name)
-{
-	struct kgsl_global_memdesc *md;
-	u32 entry[2];
-	int ret;
-
-	if (of_property_read_u32_array(device->pdev->dev.of_node,
-		resource, entry, 2))
-		return ERR_PTR(-ENODEV);
-
-	md = kzalloc(sizeof(*md), GFP_KERNEL);
-	if (!md)
-		return ERR_PTR(-ENOMEM);
-
-	kgsl_memdesc_init(device, &md->memdesc, 0);
-	md->memdesc.priv = KGSL_MEMDESC_GLOBAL;
-	md->memdesc.physaddr = entry[0];
-	md->memdesc.size = entry[1];
-
-	ret = kgsl_memdesc_sg_dma(&md->memdesc, entry[0], entry[1]);
-	if (ret) {
-		kfree(md);
-		return ERR_PTR(ret);
-	}
-
-	md->name = name;
+	struct cp2_lock_req request;
+	unsigned int resp;
+	unsigned int *chunk_list;
+	struct scm_desc desc = {0};
+	int result;
 
 	/*
-	 * No lock here, because this function is only called during probe/init
-	 * while the caller is holding the mutex
+	 * Flush the virt addr range before sending the memory to the
+	 * secure environment to ensure the data is actually present
+	 * in RAM
+	 *
+	 * Chunk_list holds the physical address of secure memory.
+	 * Pass in the virtual address of chunk_list to flush.
+	 * Chunk_list size is 1 because secure memory is physically
+	 * contiguous.
 	 */
-	list_add_tail(&md->node, &device->globals);
+	chunk_list = kzalloc(sizeof(unsigned int), GFP_KERNEL);
+	if (!chunk_list)
+		return -ENOMEM;
 
-	kgsl_mmu_map_global(device, &md->memdesc, 0);
+	chunk_list[0] = memdesc->physaddr;
+	dmac_flush_range((void *)chunk_list, (void *)chunk_list + 1);
 
-	return &md->memdesc;
+	request.chunks.chunk_list = virt_to_phys(chunk_list);
+	/*
+	 * virt_to_phys(chunk_list) may be an address > 4GB. It is guaranteed
+	 * that when using scm_call (the older interface), the phys addresses
+	 * will be restricted to below 4GB.
+	 */
+	desc.args[0] = virt_to_phys(chunk_list);
+	desc.args[1] = request.chunks.chunk_list_size = 1;
+	desc.args[2] = request.chunks.chunk_size = (unsigned int) memdesc->size;
+	desc.args[3] = request.mem_usage = 0;
+	desc.args[4] = request.lock = lock;
+	desc.args[5] = 0;
+	desc.arginfo = SCM_ARGS(6, SCM_RW, SCM_VAL, SCM_VAL, SCM_VAL, SCM_VAL,
+				SCM_VAL);
+	kmap_flush_unused();
+	/*
+	 * scm_call2 now supports both 32 and 64 bit calls
+	 * so we dont need scm_call separately.
+	 */
+		result = scm_call2(SCM_SIP_FNID(SCM_SVC_MP,
+				   MEM_PROTECT_LOCK_ID2_FLAT), &desc);
+		resp = desc.ret[0];
+
+	kfree(chunk_list);
+	return result;
 }
 
-static struct kgsl_memdesc *
-kgsl_allocate_secure_global(struct kgsl_device *device,
-		u64 size, u64 flags, u32 priv, const char *name)
+static int kgsl_cma_alloc_secure(struct kgsl_device *device,
+			struct kgsl_memdesc *memdesc, uint64_t size)
 {
-	struct kgsl_global_memdesc *md;
-	int ret;
+	struct kgsl_iommu *iommu = KGSL_IOMMU_PRIV(device);
+	int result = 0;
+	size_t aligned;
 
-	md = kzalloc(sizeof(*md), GFP_KERNEL);
-	if (!md)
-		return ERR_PTR(-ENOMEM);
+	/* Align size to 1M boundaries */
+	aligned = ALIGN(size, SZ_1M);
 
-	/* Make sure that we get global memory from system memory */
-	priv |= KGSL_MEMDESC_GLOBAL | KGSL_MEMDESC_SYSMEM;
+	/* The SCM call uses an unsigned int for the size */
+	if (aligned == 0 || aligned > UINT_MAX)
+		return -EINVAL;
 
-	ret = kgsl_allocate_secure(device, &md->memdesc, size, flags, priv);
-	if (ret) {
-		kfree(md);
-		return ERR_PTR(ret);
+	/*
+	 * If there is more than a page gap between the requested size and the
+	 * aligned size we don't need to add more memory for a guard page. Yay!
+	 */
+
+	if (memdesc->priv & KGSL_MEMDESC_GUARD_PAGE)
+		if (aligned - size >= SZ_4K)
+			memdesc->priv &= ~KGSL_MEMDESC_GUARD_PAGE;
+
+	memdesc->size = aligned;
+	memdesc->ops = &kgsl_cma_ops;
+	memdesc->dev = iommu->ctx[KGSL_IOMMU_CONTEXT_SECURE].dev;
+
+	memdesc->hostptr = dma_alloc_attrs(memdesc->dev, aligned,
+		&memdesc->physaddr, GFP_KERNEL, memdesc->attrs);
+
+	if (memdesc->hostptr == NULL) {
+		result = -ENOMEM;
+		goto err;
 	}
 
-	md->name = name;
+	result = kgsl_memdesc_sg_dma(memdesc, memdesc->physaddr, aligned);
+	if (result)
+		goto err;
 
-	/*
-	 * No lock here, because this function is only called during probe/init
-	 * while the caller is holding the mutex
-	 */
-	list_add_tail(&md->node, &device->globals);
+	result = scm_lock_chunk(memdesc, 1);
 
-	/*
-	 * No offset needed, we'll get an address inside of the pagetable
-	 * normally
-	 */
-	kgsl_mmu_map_global(device, &md->memdesc, 0);
-	kgsl_trace_gpu_mem_total(device, md->memdesc.size);
+	if (result != 0)
+		goto err;
 
-	return &md->memdesc;
+	memdesc->priv |= KGSL_MEMDESC_TZ_LOCKED;
+
+	/* Record statistics */
+	KGSL_STATS_ADD(aligned, &kgsl_driver.stats.secure,
+	       &kgsl_driver.stats.secure_max);
+
+	mod_node_page_state(page_pgdat(phys_to_page(memdesc->physaddr)),
+			NR_UNRECLAIMABLE_PAGES, (aligned >> PAGE_SHIFT));
+err:
+	if (result)
+		kgsl_sharedmem_free(memdesc);
+
+	return result;
 }
 
-struct kgsl_memdesc *kgsl_allocate_global(struct kgsl_device *device,
-		u64 size, u32 padding, u64 flags, u32 priv, const char *name)
+/**
+ * kgsl_cma_unlock_secure() - Unlock secure memory by calling TZ
+ * @memdesc: memory descriptor
+ */
+static void kgsl_cma_unlock_secure(struct kgsl_memdesc *memdesc)
 {
-	int ret;
-	struct kgsl_global_memdesc *md;
+	if (memdesc->size == 0 || !(memdesc->priv & KGSL_MEMDESC_TZ_LOCKED))
+		return;
 
-	if (flags & KGSL_MEMFLAGS_SECURE)
-		return kgsl_allocate_secure_global(device, size, flags, priv,
-			name);
-
-	md = kzalloc(sizeof(*md), GFP_KERNEL);
-	if (!md)
-		return ERR_PTR(-ENOMEM);
-
-	/*
-	 * Make sure that we get global memory from system memory to keep from
-	 * taking up pool memory for the life of the driver
-	 */
-	priv |= KGSL_MEMDESC_GLOBAL | KGSL_MEMDESC_SYSMEM;
-
-	ret = kgsl_allocate_kernel(device, &md->memdesc, size, flags, priv);
-	if (ret) {
-		kfree(md);
-		return ERR_PTR(ret);
-	}
-
-	md->name = name;
-
-	/*
-	 * No lock here, because this function is only called during probe/init
-	 * while the caller is holding the mute
-	 */
-	list_add_tail(&md->node, &device->globals);
-
-	kgsl_mmu_map_global(device, &md->memdesc, padding);
-	kgsl_trace_gpu_mem_total(device, md->memdesc.size);
-
-	return &md->memdesc;
-}
-
-void kgsl_free_globals(struct kgsl_device *device)
-{
-	struct kgsl_global_memdesc *md, *tmp;
-
-	list_for_each_entry_safe(md, tmp, &device->globals, node) {
-		kgsl_sharedmem_free(&md->memdesc);
-		list_del(&md->node);
-		kfree(md);
-	}
+	scm_lock_chunk(memdesc, 0);
 }
 
 void kgsl_sharedmem_set_noretry(bool val)
@@ -1475,4 +1671,42 @@ void kgsl_sharedmem_set_noretry(bool val)
 bool kgsl_sharedmem_get_noretry(void)
 {
 	return sharedmem_noretry_flag;
+}
+
+void kgsl_zero_page(struct page *p, unsigned int order)
+{
+	int i;
+
+	for (i = 0; i < (1 << order); i++) {
+		struct page *page = nth_page(p, i);
+		void *addr = kmap_atomic(page);
+
+		memset(addr, 0, PAGE_SIZE);
+		dmac_flush_range(addr, addr + PAGE_SIZE);
+		kunmap_atomic(addr);
+	}
+}
+
+void kgsl_flush_page(struct page *page)
+{
+	void *addr = kmap_atomic(page);
+
+	dmac_flush_range(addr, addr + PAGE_SIZE);
+	kunmap_atomic(addr);
+}
+
+unsigned int kgsl_gfp_mask(unsigned int page_order)
+{
+	unsigned int gfp_mask = __GFP_HIGHMEM;
+
+	if (page_order > 0) {
+		gfp_mask |= __GFP_COMP | __GFP_NORETRY | __GFP_NOWARN;
+		gfp_mask &= ~__GFP_RECLAIM;
+	} else
+		gfp_mask |= GFP_KERNEL;
+
+	if (kgsl_sharedmem_get_noretry())
+		gfp_mask |= __GFP_NORETRY | __GFP_NOWARN;
+
+	return gfp_mask;
 }

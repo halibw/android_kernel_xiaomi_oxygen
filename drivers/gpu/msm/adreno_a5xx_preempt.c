@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2014-2017,2019 The Linux Foundation. All rights reserved.
+ * Copyright (c) 2014-2017,2019-2020 The Linux Foundation. All rights reserved.
  */
 
 #include "adreno.h"
@@ -16,17 +16,17 @@
 
 static void _update_wptr(struct adreno_device *adreno_dev, bool reset_timer)
 {
-	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct adreno_ringbuffer *rb = adreno_dev->cur_rb;
 	unsigned int wptr;
 	unsigned long flags;
 
 	spin_lock_irqsave(&rb->preempt_lock, flags);
 
-	kgsl_regread(device, A5XX_CP_RB_WPTR, &wptr);
+	adreno_readreg(adreno_dev, ADRENO_REG_CP_RB_WPTR, &wptr);
 
 	if (wptr != rb->wptr) {
-		kgsl_regwrite(device, A5XX_CP_RB_WPTR, rb->wptr);
+		adreno_writereg(adreno_dev, ADRENO_REG_CP_RB_WPTR,
+			rb->wptr);
 		/*
 		 * In case something got submitted while preemption was on
 		 * going, reset the timer.
@@ -39,6 +39,12 @@ static void _update_wptr(struct adreno_device *adreno_dev, bool reset_timer)
 			msecs_to_jiffies(adreno_drawobj_timeout);
 
 	spin_unlock_irqrestore(&rb->preempt_lock, flags);
+}
+
+static inline bool adreno_move_preempt_state(struct adreno_device *adreno_dev,
+	enum adreno_preempt_states old, enum adreno_preempt_states new)
+{
+	return (atomic_cmpxchg(&adreno_dev->preempt.state, old, new) == old);
 }
 
 static void _a5xx_preemption_done(struct adreno_device *adreno_dev)
@@ -54,7 +60,7 @@ static void _a5xx_preemption_done(struct adreno_device *adreno_dev)
 	if (!kgsl_state_is_awake(device))
 		return;
 
-	kgsl_regread(device, A5XX_CP_CONTEXT_SWITCH_CNTL, &status);
+	adreno_readreg(adreno_dev, ADRENO_REG_CP_PREEMPT, &status);
 
 	if (status != 0) {
 		dev_err(device->dev,
@@ -103,7 +109,7 @@ static void _a5xx_preemption_fault(struct adreno_device *adreno_dev)
 	 * was successful then just transition to the complete state
 	 */
 	if (kgsl_state_is_awake(device)) {
-		kgsl_regread(device, A5XX_CP_CONTEXT_SWITCH_CNTL, &status);
+		adreno_readreg(adreno_dev, ADRENO_REG_CP_PREEMPT, &status);
 
 		if (status == 0) {
 			adreno_set_preempt_state(adreno_dev,
@@ -142,6 +148,21 @@ static void _a5xx_preemption_worker(struct work_struct *work)
 		_a5xx_preemption_fault(adreno_dev);
 
 	mutex_unlock(&device->mutex);
+}
+
+static void _a5xx_preemption_timer(struct timer_list *t)
+{
+	struct adreno_preemption *preempt = from_timer(preempt, t, timer);
+	struct adreno_device *adreno_dev = container_of(preempt,
+						struct adreno_device, preempt);
+
+	/* We should only be here from a triggered state */
+	if (!adreno_move_preempt_state(adreno_dev,
+		ADRENO_PREEMPT_TRIGGERED, ADRENO_PREEMPT_FAULTED))
+		return;
+
+	/* Schedule the worker to take care of the details */
+	queue_work(system_unbound_wq, &adreno_dev->preempt.work);
 }
 
 /* Find the highest priority active ringbuffer */
@@ -220,26 +241,26 @@ void a5xx_preemption_trigger(struct adreno_device *adreno_dev)
 	 * preemption_desc at init time, so no need to check if
 	 * sharedmem accesses to these memdescs succeed.
 	 */
-	kgsl_sharedmem_readq(next->pagetable_desc, &ttbr0,
+	kgsl_sharedmem_readq(&next->pagetable_desc, &ttbr0,
 		PT_INFO_OFFSET(ttbr0));
-	kgsl_sharedmem_readl(next->pagetable_desc, &contextidr,
+	kgsl_sharedmem_readl(&next->pagetable_desc, &contextidr,
 		PT_INFO_OFFSET(contextidr));
 
-	kgsl_sharedmem_writel(next->preemption_desc,
+	kgsl_sharedmem_writel(device, &next->preemption_desc,
 		PREEMPT_RECORD(wptr), next->wptr);
 
 	spin_unlock_irqrestore(&next->preempt_lock, flags);
 
 	/* And write it to the smmu info */
-	kgsl_sharedmem_writeq(iommu->smmu_info,
+	kgsl_sharedmem_writeq(device, &iommu->smmu_info,
 		PREEMPT_SMMU_RECORD(ttbr0), ttbr0);
-	kgsl_sharedmem_writel(iommu->smmu_info,
+	kgsl_sharedmem_writel(device, &iommu->smmu_info,
 		PREEMPT_SMMU_RECORD(context_idr), contextidr);
 
 	kgsl_regwrite(device, A5XX_CP_CONTEXT_SWITCH_RESTORE_ADDR_LO,
-		lower_32_bits(next->preemption_desc->gpuaddr));
+		lower_32_bits(next->preemption_desc.gpuaddr));
 	kgsl_regwrite(device, A5XX_CP_CONTEXT_SWITCH_RESTORE_ADDR_HI,
-		upper_32_bits(next->preemption_desc->gpuaddr));
+		upper_32_bits(next->preemption_desc.gpuaddr));
 
 	adreno_dev->next_rb = next;
 
@@ -253,19 +274,18 @@ void a5xx_preemption_trigger(struct adreno_device *adreno_dev)
 	adreno_set_preempt_state(adreno_dev, ADRENO_PREEMPT_TRIGGERED);
 
 	/* Trigger the preemption */
-	kgsl_regwrite(device, A5XX_CP_CONTEXT_SWITCH_CNTL, 1);
+	adreno_writereg(adreno_dev, ADRENO_REG_CP_PREEMPT, 1);
 }
 
 void a5xx_preempt_callback(struct adreno_device *adreno_dev, int bit)
 {
-	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	unsigned int status;
 
 	if (!adreno_move_preempt_state(adreno_dev,
 		ADRENO_PREEMPT_TRIGGERED, ADRENO_PREEMPT_PENDING))
 		return;
 
-	kgsl_regread(device, A5XX_CP_CONTEXT_SWITCH_CNTL, &status);
+	adreno_readreg(adreno_dev, ADRENO_REG_CP_PREEMPT, &status);
 
 	if (status != 0) {
 		dev_err(KGSL_DEVICE(adreno_dev)->dev,
@@ -279,7 +299,7 @@ void a5xx_preempt_callback(struct adreno_device *adreno_dev, int bit)
 		 * there then we have to assume something bad happened
 		 */
 		adreno_set_preempt_state(adreno_dev, ADRENO_PREEMPT_COMPLETE);
-		adreno_dispatcher_schedule(device);
+		adreno_dispatcher_schedule(KGSL_DEVICE(adreno_dev));
 		return;
 	}
 
@@ -326,7 +346,7 @@ unsigned int a5xx_preemption_pre_ibsubmit(
 			unsigned int *cmds, struct kgsl_context *context)
 {
 	unsigned int *cmds_orig = cmds;
-	uint64_t gpuaddr = rb->preemption_desc->gpuaddr;
+	uint64_t gpuaddr = rb->preemption_desc.gpuaddr;
 	unsigned int preempt_style = 0;
 
 	if (context) {
@@ -443,32 +463,31 @@ void a5xx_preemption_start(struct adreno_device *adreno_dev)
 	adreno_set_preempt_state(adreno_dev, ADRENO_PREEMPT_NONE);
 
 	/* smmu_info is allocated and mapped in a5xx_preemption_iommu_init */
-	kgsl_sharedmem_writel(iommu->smmu_info,
+	kgsl_sharedmem_writel(device, &iommu->smmu_info,
 		PREEMPT_SMMU_RECORD(magic), A5XX_CP_SMMU_INFO_MAGIC_REF);
-	kgsl_sharedmem_writeq(iommu->smmu_info,
+	kgsl_sharedmem_writeq(device, &iommu->smmu_info,
 		PREEMPT_SMMU_RECORD(ttbr0), MMU_DEFAULT_TTBR0(device));
 
 	/* The CP doesn't use the asid record, so poison it */
-	kgsl_sharedmem_writel(iommu->smmu_info,
+	kgsl_sharedmem_writel(device, &iommu->smmu_info,
 		PREEMPT_SMMU_RECORD(asid), 0xDECAFBAD);
-	kgsl_sharedmem_writel(iommu->smmu_info,
+	kgsl_sharedmem_writel(device, &iommu->smmu_info,
 		PREEMPT_SMMU_RECORD(context_idr),
 		MMU_DEFAULT_CONTEXTIDR(device));
 
-	kgsl_regwrite(device, A5XX_CP_CONTEXT_SWITCH_SMMU_INFO_LO,
-		lower_32_bits(iommu->smmu_info->gpuaddr));
-
-	kgsl_regwrite(device, A5XX_CP_CONTEXT_SWITCH_SMMU_INFO_HI,
-		upper_32_bits(iommu->smmu_info->gpuaddr));
+	adreno_writereg64(adreno_dev,
+			ADRENO_REG_CP_CONTEXT_SWITCH_SMMU_INFO_LO,
+			ADRENO_REG_CP_CONTEXT_SWITCH_SMMU_INFO_HI,
+			iommu->smmu_info.gpuaddr);
 
 	FOR_EACH_RINGBUFFER(adreno_dev, rb, i) {
 		/*
 		 * preemption_desc is allocated and mapped at init time,
 		 * so no need to check sharedmem_writel return value
 		 */
-		kgsl_sharedmem_writel(rb->preemption_desc,
+		kgsl_sharedmem_writel(device, &rb->preemption_desc,
 			PREEMPT_RECORD(rptr), 0);
-		kgsl_sharedmem_writel(rb->preemption_desc,
+		kgsl_sharedmem_writel(device, &rb->preemption_desc,
 			PREEMPT_RECORD(wptr), 0);
 
 		adreno_ringbuffer_set_pagetable(rb,
@@ -481,42 +500,95 @@ static int a5xx_preemption_ringbuffer_init(struct adreno_device *adreno_dev,
 		struct adreno_ringbuffer *rb, uint64_t counteraddr)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+	int ret;
 
-	if (IS_ERR_OR_NULL(rb->preemption_desc))
-		rb->preemption_desc = kgsl_allocate_global(device,
-			A5XX_CP_CTXRECORD_SIZE_IN_BYTES, SZ_16K, 0,
-			KGSL_MEMDESC_PRIVILEGED, "preemption_desc");
+	ret = kgsl_allocate_global(device, &rb->preemption_desc,
+		A5XX_CP_CTXRECORD_SIZE_IN_BYTES, 0, KGSL_MEMDESC_PRIVILEGED,
+		"preemption_desc");
+	if (ret)
+		return ret;
 
-	if (IS_ERR(rb->preemption_desc))
-		return PTR_ERR(rb->preemption_desc);
-
-	kgsl_sharedmem_writel(rb->preemption_desc,
+	kgsl_sharedmem_writel(device, &rb->preemption_desc,
 		PREEMPT_RECORD(magic), A5XX_CP_CTXRECORD_MAGIC_REF);
-	kgsl_sharedmem_writel(rb->preemption_desc,
+	kgsl_sharedmem_writel(device, &rb->preemption_desc,
 		PREEMPT_RECORD(info), 0);
-	kgsl_sharedmem_writel(rb->preemption_desc,
+	kgsl_sharedmem_writel(device, &rb->preemption_desc,
 		PREEMPT_RECORD(data), 0);
-	kgsl_sharedmem_writel(rb->preemption_desc,
+	kgsl_sharedmem_writel(device, &rb->preemption_desc,
 		PREEMPT_RECORD(cntl), A5XX_CP_RB_CNTL_DEFAULT);
-	kgsl_sharedmem_writel(rb->preemption_desc,
+	kgsl_sharedmem_writel(device, &rb->preemption_desc,
 		PREEMPT_RECORD(rptr), 0);
-	kgsl_sharedmem_writel(rb->preemption_desc,
+	kgsl_sharedmem_writel(device, &rb->preemption_desc,
 		PREEMPT_RECORD(wptr), 0);
-	kgsl_sharedmem_writeq(rb->preemption_desc,
+	kgsl_sharedmem_writeq(device, &rb->preemption_desc,
 		PREEMPT_RECORD(rptr_addr), SCRATCH_RPTR_GPU_ADDR(device,
 			rb->id));
-	kgsl_sharedmem_writeq(rb->preemption_desc,
-		PREEMPT_RECORD(rbase), rb->buffer_desc->gpuaddr);
-	kgsl_sharedmem_writeq(rb->preemption_desc,
+	kgsl_sharedmem_writeq(device, &rb->preemption_desc,
+		PREEMPT_RECORD(rbase), rb->buffer_desc.gpuaddr);
+	kgsl_sharedmem_writeq(device, &rb->preemption_desc,
 		PREEMPT_RECORD(counter), counteraddr);
 
 	return 0;
 }
 
-int a5xx_preemption_init(struct adreno_device *adreno_dev)
+#ifdef CONFIG_QCOM_KGSL_IOMMU
+static int a5xx_preemption_iommu_init(struct adreno_device *adreno_dev)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct kgsl_iommu *iommu = KGSL_IOMMU_PRIV(device);
+
+	/* Allocate mem for storing preemption smmu record */
+	return kgsl_allocate_global(device, &iommu->smmu_info, PAGE_SIZE,
+		KGSL_MEMFLAGS_GPUREADONLY, KGSL_MEMDESC_PRIVILEGED,
+		"smmu_info");
+}
+
+static void a5xx_preemption_iommu_close(struct adreno_device *adreno_dev)
+{
+	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+	struct kgsl_iommu *iommu = KGSL_IOMMU_PRIV(device);
+
+	kgsl_free_global(device, &iommu->smmu_info);
+}
+
+#else
+static int a5xx_preemption_iommu_init(struct adreno_device *adreno_dev)
+{
+	return -ENODEV;
+}
+
+static void a5xx_preemption_iommu_close(struct adreno_device *adreno_dev)
+{
+}
+#endif
+
+static void _preemption_close(struct adreno_device *adreno_dev)
+{
+	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+	struct adreno_preemption *preempt = &adreno_dev->preempt;
+	struct adreno_ringbuffer *rb;
+	unsigned int i;
+
+	del_timer(&preempt->timer);
+	kgsl_free_global(device, &preempt->scratch);
+	a5xx_preemption_iommu_close(adreno_dev);
+
+	FOR_EACH_RINGBUFFER(adreno_dev, rb, i) {
+		kgsl_free_global(device, &rb->preemption_desc);
+	}
+}
+
+void a5xx_preemption_close(struct adreno_device *adreno_dev)
+{
+	if (!test_bit(ADRENO_DEVICE_PREEMPTION, &adreno_dev->priv))
+		return;
+
+	_preemption_close(adreno_dev);
+}
+
+int a5xx_preemption_init(struct adreno_device *adreno_dev)
+{
+	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct adreno_preemption *preempt = &adreno_dev->preempt;
 	struct adreno_ringbuffer *rb;
 	int ret;
@@ -529,37 +601,32 @@ int a5xx_preemption_init(struct adreno_device *adreno_dev)
 
 	INIT_WORK(&preempt->work, _a5xx_preemption_worker);
 
+	timer_setup(&preempt->timer, _a5xx_preemption_timer, 0);
+
 	/* Allocate mem for storing preemption counters */
-	if (IS_ERR_OR_NULL(preempt->scratch))
-		preempt->scratch = kgsl_allocate_global(device,
-			adreno_dev->num_ringbuffers *
-			A5XX_CP_CTXRECORD_PREEMPTION_COUNTER_SIZE, 0, 0, 0,
-			"preemption_counters");
-
-	ret = PTR_ERR_OR_ZERO(preempt->scratch);
+	ret = kgsl_allocate_global(device, &preempt->scratch,
+		adreno_dev->num_ringbuffers *
+		A5XX_CP_CTXRECORD_PREEMPTION_COUNTER_SIZE, 0, 0,
+		"preemption_counters");
 	if (ret)
-		return ret;
+		goto err;
 
-	addr = preempt->scratch->gpuaddr;
+	addr = preempt->scratch.gpuaddr;
 
 	/* Allocate mem for storing preemption switch record */
 	FOR_EACH_RINGBUFFER(adreno_dev, rb, i) {
 		ret = a5xx_preemption_ringbuffer_init(adreno_dev, rb, addr);
 		if (ret)
-			return ret;
+			goto err;
 
 		addr += A5XX_CP_CTXRECORD_PREEMPTION_COUNTER_SIZE;
 	}
 
-	/* Allocate mem for storing preemption smmu record */
-	if (IS_ERR_OR_NULL(iommu->smmu_info))
-		iommu->smmu_info = kgsl_allocate_global(device, PAGE_SIZE, 0,
-			KGSL_MEMFLAGS_GPUREADONLY, KGSL_MEMDESC_PRIVILEGED,
-			"smmu_info");
+	ret = a5xx_preemption_iommu_init(adreno_dev);
 
-	if (IS_ERR(iommu->smmu_info))
-		return PTR_ERR(iommu->smmu_info);
+err:
+	if (ret)
+		_preemption_close(adreno_dev);
 
-	set_bit(ADRENO_DEVICE_PREEMPTION, &adreno_dev->priv);
-	return 0;
+	return ret;
 }

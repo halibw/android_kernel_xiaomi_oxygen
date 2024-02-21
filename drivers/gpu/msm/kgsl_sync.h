@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Copyright (c) 2012-2014,2018-2019, 2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2012-2014,2018-2021 The Linux Foundation. All rights reserved.
  */
 #ifndef __KGSL_SYNC_H
 #define __KGSL_SYNC_H
@@ -22,7 +22,7 @@
  */
 struct kgsl_sync_timeline {
 	struct kref kref;
-	char name[32];
+	char *name;
 
 	u64 fence_context;
 
@@ -119,7 +119,8 @@ static inline int kgsl_sync_timeline_create(struct kgsl_context *context)
 	return 0;
 }
 
-static inline void kgsl_sync_timeline_detach(struct kgsl_sync_timeline *ktimeline)
+static inline void kgsl_sync_timeline_detach(
+					struct kgsl_sync_timeline *ktimeline)
 {
 }
 

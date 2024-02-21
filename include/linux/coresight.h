@@ -313,6 +313,8 @@ extern void coresight_disclaim_device(void __iomem *base);
 extern void coresight_disclaim_device_unlocked(void __iomem *base);
 extern const char *coresight_alloc_device_name(struct coresight_dev_list *devs,
 					 struct device *dev);
+extern int of_get_coresight_platform_data(struct device *dev,
+                               struct coresight_platform_data *pdata);
 extern void coresight_disable_reg_clk(struct coresight_device *csdev);
 extern int coresight_enable_reg_clk(struct coresight_device *csdev);
 extern void coresight_disable_all_source_link(void);

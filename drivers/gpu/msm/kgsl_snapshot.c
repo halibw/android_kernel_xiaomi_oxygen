@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2012-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2012-2020, The Linux Foundation. All rights reserved.
  */
 
-#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/slab.h>
 #include <linux/utsname.h>
-#include <soc/qcom/minidump.h>
 
 #include "adreno_cp_parser.h"
 #include "kgsl_device.h"
@@ -30,25 +28,6 @@ struct snapshot_obj_itr {
 	size_t remain;  /* Bytes remaining in buffer */
 	size_t write;   /* Bytes written so far */
 };
-
-static void add_to_minidump(struct kgsl_device *device)
-{
-	struct md_region md_entry;
-	int ret;
-
-	if (!msm_minidump_enabled() || device->snapshot_memory.in_minidump)
-		return;
-
-	scnprintf(md_entry.name, sizeof(md_entry.name), "GPU_SNAPSHOT");
-	md_entry.virt_addr = (u64)(device->snapshot_memory.ptr);
-	md_entry.phys_addr = __pa(device->snapshot_memory.ptr);
-	md_entry.size = device->snapshot_memory.size;
-	ret = msm_minidump_add_region(&md_entry);
-	if (ret < 0)
-		dev_err(device->dev, "Failed to register snapshot with minidump: %d\n", ret);
-	else
-		device->snapshot_memory.in_minidump = true;
-}
 
 static void obj_itr_init(struct snapshot_obj_itr *itr, u8 *buf,
 	loff_t offset, size_t remain)
@@ -138,14 +117,15 @@ static size_t snapshot_os(struct kgsl_device *device,
 	/* Remember the power information */
 	header->power_flags = pwr->power_flags;
 	header->power_level = pwr->active_pwrlevel;
-	header->power_interval_timeout = pwr->interval_timeout;
+	header->power_interval_timeout =
+		jiffies_to_msecs(pwr->interval_timeout);
 	header->grpclk = kgsl_get_clkrate(pwr->grp_clks[0]);
 
 	/*
 	 * Save the last active context from global index since its more
 	 * reliable than currrent RB index
 	 */
-	kgsl_sharedmem_readl(device->memstore, &header->current_context,
+	kgsl_sharedmem_readl(&device->memstore, &header->current_context,
 		KGSL_MEMSTORE_OFFSET(KGSL_MEMSTORE_GLOBAL, current_context));
 
 	context = kgsl_context_get(device, header->current_context);
@@ -225,7 +205,8 @@ static size_t snapshot_os_no_ctxt(struct kgsl_device *device,
 	/* Remember the power information */
 	header->power_flags = pwr->power_flags;
 	header->power_level = pwr->active_pwrlevel;
-	header->power_interval_timeout = pwr->interval_timeout;
+	header->power_interval_timeout =
+		jiffies_to_msecs(pwr->interval_timeout);
 	header->grpclk = kgsl_get_clkrate(pwr->grp_clks[0]);
 
 	/* Return the size of the data segment */
@@ -237,6 +218,7 @@ static void kgsl_snapshot_put_object(struct kgsl_snapshot_object *obj)
 	list_del(&obj->node);
 
 	obj->entry->memdesc.priv &= ~KGSL_MEMDESC_FROZEN;
+	obj->entry->memdesc.priv &= ~KGSL_MEMDESC_SKIP_RECLAIM;
 	kgsl_mem_entry_put(obj->entry);
 
 	kfree(obj);
@@ -292,6 +274,7 @@ int kgsl_snapshot_have_object(struct kgsl_snapshot *snapshot,
 
 	return 0;
 }
+EXPORT_SYMBOL(kgsl_snapshot_have_object);
 
 /**
  * kgsl_snapshot_get_object() - Mark a GPU buffer to be frozen
@@ -335,6 +318,13 @@ int kgsl_snapshot_get_object(struct kgsl_snapshot *snapshot,
 	if (mem_type == KGSL_MEMTYPE_TEXTURE ||
 		mem_type == KGSL_MEMTYPE_EGL_SURFACE ||
 		mem_type == KGSL_MEMTYPE_EGL_IMAGE) {
+		ret = 0;
+		goto err_put;
+	}
+
+	/* Do not save sparse memory */
+	if (entry->memdesc.flags & KGSL_MEMFLAGS_SPARSE_VIRT ||
+			entry->memdesc.flags & KGSL_MEMFLAGS_SPARSE_PHYS) {
 		ret = 0;
 		goto err_put;
 	}
@@ -412,9 +402,11 @@ int kgsl_snapshot_get_object(struct kgsl_snapshot *snapshot,
 
 	return ret;
 err_put:
+	entry->memdesc.priv &= ~KGSL_MEMDESC_SKIP_RECLAIM;
 	kgsl_mem_entry_put(entry);
 	return ret;
 }
+EXPORT_SYMBOL(kgsl_snapshot_get_object);
 
 /**
  * kgsl_snapshot_dump_registers - helper function to dump device registers
@@ -468,6 +460,7 @@ size_t kgsl_snapshot_dump_registers(struct kgsl_device *device, u8 *buf,
 	/* Return the size of the section */
 	return (count * 8) + sizeof(*header);
 }
+EXPORT_SYMBOL(kgsl_snapshot_dump_registers);
 
 struct kgsl_snapshot_indexed_registers {
 	unsigned int index;
@@ -531,6 +524,7 @@ void kgsl_snapshot_indexed_registers(struct kgsl_device *device,
 	kgsl_snapshot_add_section(device, KGSL_SNAPSHOT_SECTION_INDEXED_REGS,
 		snapshot, kgsl_snapshot_dump_indexed_regs, &iregs);
 }
+EXPORT_SYMBOL(kgsl_snapshot_indexed_registers);
 
 /**
  * kgsl_snapshot_add_section() - Add a new section to the GPU snapshot
@@ -632,27 +626,9 @@ static void isdb_write(void __iomem *base, u32 offset)
 
 static void set_isdb_breakpoint_registers(struct kgsl_device *device)
 {
-	struct clk *clk;
-	int ret;
-
 	if (!device->set_isdb_breakpoint || device->ftbl->is_hwcg_on(device)
 					|| device->qdss_gfx_virt == NULL)
 		return;
-
-	clk = clk_get(&device->pdev->dev, "apb_pclk");
-
-	if (IS_ERR(clk)) {
-		dev_err(device->dev, "Unable to get QDSS clock\n");
-		goto err;
-	}
-
-	ret = clk_prepare_enable(clk);
-
-	if (ret) {
-		dev_err(device->dev, "QDSS Clock enable error: %d\n", ret);
-		clk_put(clk);
-		goto err;
-	}
 
 	/* Issue break command for all six SPs */
 	isdb_write(device->qdss_gfx_virt, 0x0000);
@@ -661,108 +637,6 @@ static void set_isdb_breakpoint_registers(struct kgsl_device *device)
 	isdb_write(device->qdss_gfx_virt, 0x3000);
 	isdb_write(device->qdss_gfx_virt, 0x4000);
 	isdb_write(device->qdss_gfx_virt, 0x5000);
-
-	clk_disable_unprepare(clk);
-	clk_put(clk);
-
-	return;
-
-err:
-	/* Do not force kernel panic if isdb writes did not go through */
-	device->force_panic = false;
-}
-
-static void kgsl_device_snapshot_atomic(struct kgsl_device *device)
-{
-	struct kgsl_snapshot_header *header;
-	struct kgsl_snapshot *snapshot;
-	phys_addr_t pa;
-
-	if (device->snapshot && device->force_panic)
-		return;
-
-	if (!atomic_read(&device->active_cnt)) {
-		dev_err(device->dev, "snapshot: device is powered off\n");
-		return;
-	}
-
-	device->snapshot_memory_atomic.size = device->snapshot_memory.size;
-	if (!device->snapshot_faultcount) {
-		/* Use non-atomic snapshot memory if it is unused */
-		device->snapshot_memory_atomic.ptr = device->snapshot_memory.ptr;
-	} else {
-		device->snapshot_memory_atomic.ptr = devm_kzalloc(&device->pdev->dev,
-				device->snapshot_memory_atomic.size, GFP_ATOMIC);
-
-		/* If we fail to allocate more than 1MB fall back to 1MB */
-		if ((!device->snapshot_memory_atomic.ptr) &&
-			device->snapshot_memory_atomic.size > SZ_1M) {
-			dev_err(device->dev, "Retrying atomic snapshot with 1MB\n");
-			device->snapshot_memory_atomic.size = SZ_1M;
-			device->snapshot_memory_atomic.ptr = devm_kzalloc(&device->pdev->dev,
-				device->snapshot_memory_atomic.size, GFP_ATOMIC);
-		}
-
-		if (!device->snapshot_memory_atomic.ptr) {
-			dev_err(device->dev,
-				"KGSL failed to allocate memory for atomic snapshot\n");
-			return;
-		}
-	}
-
-	/* Allocate memory for the snapshot instance */
-	snapshot = kzalloc(sizeof(*snapshot), GFP_ATOMIC);
-	if (snapshot == NULL)
-		return;
-
-	device->snapshot_atomic = true;
-	INIT_LIST_HEAD(&snapshot->obj_list);
-	INIT_LIST_HEAD(&snapshot->cp_list);
-
-	snapshot->start = device->snapshot_memory_atomic.ptr;
-	snapshot->ptr = device->snapshot_memory_atomic.ptr;
-	snapshot->remain = device->snapshot_memory_atomic.size;
-
-	header = (struct kgsl_snapshot_header *) snapshot->ptr;
-
-	header->magic = SNAPSHOT_MAGIC;
-	header->gpuid = kgsl_gpuid(device, &header->chipid);
-
-	snapshot->ptr += sizeof(*header);
-	snapshot->remain -= sizeof(*header);
-	snapshot->size += sizeof(*header);
-
-	/* Build the Linux specific header */
-	kgsl_snapshot_add_section(device, KGSL_SNAPSHOT_SECTION_OS,
-			snapshot, snapshot_os_no_ctxt, NULL);
-
-	/*
-	 * Trigger both GPU and GMU snapshot. GPU specific code
-	 * will take care of whether to dumps full state or only
-	 * GMU state based on current GPU power state.
-	 */
-	if (device->ftbl->snapshot)
-		device->ftbl->snapshot(device, snapshot, NULL);
-
-	if (msm_minidump_enabled()) {
-		struct md_region md_entry;
-		int ret;
-
-		scnprintf(md_entry.name, sizeof(md_entry.name),
-				"ATOMIC_GPU_SNAPSHOT");
-		md_entry.virt_addr = (u64)(device->snapshot_memory_atomic.ptr);
-		md_entry.phys_addr = __pa(device->snapshot_memory_atomic.ptr);
-		md_entry.size = device->snapshot_memory_atomic.size;
-		ret = msm_minidump_add_region(&md_entry);
-		if (ret < 0)
-			dev_err(device->dev,
-				"Fail to add atomic snapshot with minidump: %d\n", ret);
-	}
-
-	/* log buffer info to aid in ramdump fault tolerance */
-	pa = __pa(device->snapshot_memory_atomic.ptr);
-	dev_err(device->dev, "Atomic GPU snapshot created at pa %pa++0x%zx\n",
-			&pa, snapshot->size);
 }
 
 /**
@@ -835,6 +709,7 @@ void kgsl_device_snapshot(struct kgsl_device *device,
 	snapshot->start = device->snapshot_memory.ptr;
 	snapshot->ptr = device->snapshot_memory.ptr;
 	snapshot->remain = device->snapshot_memory.size;
+	snapshot->gmu_fault = gmu_fault;
 	snapshot->recovered = false;
 	snapshot->first_read = true;
 	snapshot->sysfs_read = 0;
@@ -881,8 +756,6 @@ void kgsl_device_snapshot(struct kgsl_device *device,
 	dev_err(device->dev, "%s snapshot created at pa %pa++0x%zx\n",
 			gmu_fault ? "GMU" : "GPU", &pa, snapshot->size);
 
-	add_to_minidump(device);
-
 	if (device->skip_ib_capture)
 		BUG_ON(device->force_panic);
 
@@ -896,6 +769,7 @@ void kgsl_device_snapshot(struct kgsl_device *device,
 	 */
 	kgsl_schedule_work(&snapshot->work);
 }
+EXPORT_SYMBOL(kgsl_device_snapshot);
 
 /* An attribute for showing snapshot details */
 struct kgsl_snapshot_attribute {
@@ -1238,52 +1112,50 @@ static const struct attribute *snapshot_attrs[] = {
 	NULL,
 };
 
-static int kgsl_panic_notifier_callback(struct notifier_block *nb,
-		unsigned long action, void *unused)
+/**
+ * kgsl_device_snapshot_init() - add resources for the device GPU snapshot
+ * @device: The device to initialize
+ *
+ * Allocate memory for a GPU snapshot for the specified device,
+ * and create the sysfs files to manage it
+ */
+int kgsl_device_snapshot_init(struct kgsl_device *device)
 {
-	struct kgsl_device *device = container_of(nb, struct kgsl_device,
-							panic_nb);
+	int ret;
 
-	/* To send NMI to GMU */
-	device->gmu_fault = true;
-	kgsl_device_snapshot_atomic(device);
+	device->snapshot_memory.size = KGSL_SNAPSHOT_MEMSIZE;
 
-	return NOTIFY_OK;
-}
-
-void kgsl_device_snapshot_probe(struct kgsl_device *device, u32 size)
-{
-	device->snapshot_memory.size = size;
-
-	device->snapshot_memory.ptr = devm_kzalloc(&device->pdev->dev,
-		device->snapshot_memory.size, GFP_KERNEL);
+	of_property_read_u32(device->pdev->dev.of_node,
+		"qcom,snapshot-size", &device->snapshot_memory.size);
 
 	/*
-	 * If we fail to allocate more than 1MB for snapshot fall back
-	 * to 1MB
+	 * Choosing a memory size of 0 is essentially the same as disabling
+	 * snapshotting
 	 */
-	if (WARN_ON((!device->snapshot_memory.ptr) && size > SZ_1M)) {
-		device->snapshot_memory.size = SZ_1M;
-		device->snapshot_memory.ptr = devm_kzalloc(&device->pdev->dev,
-			device->snapshot_memory.size, GFP_KERNEL);
-	}
+	if (device->snapshot_memory.size == 0)
+		return 0;
 
-	if (!device->snapshot_memory.ptr) {
-		dev_err(device->dev,
-			"KGSL failed to allocate memory for snapshot\n");
-		return;
-	}
+	/*
+	 * I'm not sure why anybody would choose to do so but make sure
+	 * that we can at least fit the snapshot header in the requested
+	 * region
+	 */
 
-	device->snapshot_memory.in_minidump = false;
+	if (device->snapshot_memory.size < sizeof(struct kgsl_snapshot_header))
+		device->snapshot_memory.size =
+			sizeof(struct kgsl_snapshot_header);
+
+	device->snapshot_memory.ptr = kzalloc(device->snapshot_memory.size,
+		GFP_KERNEL);
+
+	if (device->snapshot_memory.ptr == NULL)
+		return -ENOMEM;
+
 	device->snapshot = NULL;
 	device->snapshot_faultcount = 0;
 	device->force_panic = false;
 	device->snapshot_crashdumper = true;
 	device->snapshot_legacy = false;
-
-	device->snapshot_atomic = false;
-	device->panic_nb.notifier_call = kgsl_panic_notifier_callback;
-	device->panic_nb.priority = 1;
 
 	/*
 	 * Set this to false so that we only ever keep the first snapshot around
@@ -1292,15 +1164,20 @@ void kgsl_device_snapshot_probe(struct kgsl_device *device, u32 size)
 	 */
 	device->prioritize_unrecoverable = false;
 
-	if (kobject_init_and_add(&device->snapshot_kobj, &ktype_snapshot,
-		&device->dev->kobj, "snapshot"))
-		return;
+	ret = kobject_init_and_add(&device->snapshot_kobj, &ktype_snapshot,
+		&device->dev->kobj, "snapshot");
+	if (ret)
+		return ret;
 
-	WARN_ON(sysfs_create_bin_file(&device->snapshot_kobj, &snapshot_attr));
-	WARN_ON(sysfs_create_files(&device->snapshot_kobj, snapshot_attrs));
-	atomic_notifier_chain_register(&panic_notifier_list,
-			&device->panic_nb);
+	ret = sysfs_create_bin_file(&device->snapshot_kobj, &snapshot_attr);
+	if (ret)
+		return ret;
+
+	ret = sysfs_create_files(&device->snapshot_kobj, snapshot_attrs);
+
+	return ret;
 }
+EXPORT_SYMBOL(kgsl_device_snapshot_init);
 
 /**
  * kgsl_device_snapshot_close() - take down snapshot memory for a device
@@ -1311,25 +1188,20 @@ void kgsl_device_snapshot_probe(struct kgsl_device *device, u32 size)
  */
 void kgsl_device_snapshot_close(struct kgsl_device *device)
 {
-	if (msm_minidump_enabled() && device->snapshot_memory.in_minidump) {
-		struct md_region md_entry;
-
-		scnprintf(md_entry.name, sizeof(md_entry.name), "GPU_SNAPSHOT");
-		md_entry.virt_addr = (u64)(device->snapshot_memory.ptr);
-		md_entry.phys_addr = __pa(device->snapshot_memory.ptr);
-		md_entry.size = device->snapshot_memory.size;
-		if (msm_minidump_remove_region(&md_entry) < 0)
-			dev_err(device->dev, "Failed to remove snapshot with minidump\n");
-	}
-
-	atomic_notifier_chain_unregister(&panic_notifier_list,
-			&device->panic_nb);
-
 	sysfs_remove_bin_file(&device->snapshot_kobj, &snapshot_attr);
 	sysfs_remove_files(&device->snapshot_kobj, snapshot_attrs);
 
 	kobject_put(&device->snapshot_kobj);
+
+	kfree(device->snapshot_memory.ptr);
+
+	device->snapshot_memory.ptr = NULL;
+	device->snapshot_memory.size = 0;
+	device->snapshot_faultcount = 0;
+	device->force_panic = false;
+	device->snapshot_crashdumper = true;
 }
+EXPORT_SYMBOL(kgsl_device_snapshot_close);
 
 /**
  * kgsl_snapshot_add_ib_obj_list() - Add a IB object list to the snapshot
@@ -1411,7 +1283,7 @@ static void kgsl_snapshot_save_frozen_objs(struct work_struct *work)
 	size_t size = 0;
 	void *ptr;
 
-	if (snapshot->device->gmu_fault)
+	if (snapshot->gmu_fault)
 		goto gmu_only;
 
 	kgsl_snapshot_process_ib_obj_list(snapshot);
@@ -1461,7 +1333,7 @@ done:
 				snapshot->ib2base);
 
 gmu_only:
-	BUG_ON(!snapshot->device->skip_ib_capture &&
+	BUG_ON(!snapshot->device->skip_ib_capture &
 				snapshot->device->force_panic);
 	complete_all(&snapshot->dump_gate);
 }

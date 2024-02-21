@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2020-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #include <linux/dma-fence.h>
@@ -41,7 +42,8 @@ struct dma_fence *kgsl_timelines_to_fence_array(struct kgsl_device *device,
 		struct kgsl_timeline_val val;
 		struct kgsl_timeline *timeline;
 
-		if (copy_struct_from_user(&val, sizeof(val), uptr, usize)) {
+		if (copy_struct_from_user(&val, sizeof(val),
+				uptr, usize)) {
 			ret = -EFAULT;
 			goto err;
 		}
@@ -115,8 +117,8 @@ struct kgsl_timeline *kgsl_timeline_get(struct kgsl_timeline *timeline)
 	return timeline;
 }
 
-static struct kgsl_timeline *kgsl_timeline_alloc(struct kgsl_device_private *dev_priv,
-		u64 initial)
+static struct kgsl_timeline *kgsl_timeline_alloc(
+		struct kgsl_device_private *dev_priv, u64 initial)
 {
 	struct kgsl_device *device = dev_priv->device;
 	struct kgsl_timeline *timeline;
@@ -180,6 +182,7 @@ static void timeline_fence_release(struct dma_fence *fence)
 		break;
 	}
 	spin_unlock_irqrestore(&timeline->fence_lock, flags);
+
 	trace_kgsl_timeline_fence_release(f->timeline->id, fence->seqno);
 
 	kgsl_timeline_put(f->timeline);
@@ -190,8 +193,7 @@ static bool timeline_fence_signaled(struct dma_fence *fence)
 {
 	struct kgsl_timeline_fence *f = to_timeline_fence(fence);
 
-	return !__dma_fence_is_later(fence->seqno, f->timeline->value,
-		fence->ops);
+	return !__dma_fence_is_later(fence->seqno, f->timeline->value, fence->ops);
 }
 
 static bool timeline_fence_enable_signaling(struct dma_fence *fence)
@@ -231,7 +233,6 @@ static const struct dma_fence_ops timeline_fence_ops = {
 	.release = timeline_fence_release,
 	.enable_signaling = timeline_fence_enable_signaling,
 	.timeline_value_str = timeline_get_value_str,
-	.use_64bit_seqno = true,
 };
 
 static void kgsl_timeline_add_fence(struct kgsl_timeline *timeline,

@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Copyright (c) 2002,2007-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 #ifndef __KGSL_DEVICE_H
 #define __KGSL_DEVICE_H
 
 #include <linux/sched/mm.h>
 #include <linux/sched/task.h>
-#include <trace/events/gpu_mem.h>
 
 #include "kgsl.h"
 #include "kgsl_drawobj.h"
@@ -26,8 +26,7 @@
  * past its timer) and all system resources are released.  SUSPEND is	*
  * requested by the kernel and will be enforced upon all open devices.	*
  * RESET indicates that GPU or GMU hang happens. KGSL is handling	*
- * snapshot or recover GPU from hang. MINBW implies that DDR BW vote is	*
- * set to non-zero minimum value.
+ * snapshot or recover GPU from hang.					*
  */
 
 #define KGSL_STATE_NONE		0x00000000
@@ -37,7 +36,7 @@
 #define KGSL_STATE_SUSPEND	0x00000010
 #define KGSL_STATE_AWARE	0x00000020
 #define KGSL_STATE_SLUMBER	0x00000080
-#define KGSL_STATE_MINBW	0x00000100
+#define KGSL_STATE_RESET	0x00000100
 
 /**
  * enum kgsl_event_results - result codes passed to an event callback when the
@@ -51,11 +50,18 @@ enum kgsl_event_results {
 	KGSL_EVENT_CANCELLED = 2,
 };
 
-#define KGSL_FLAG_WAKE_ON_TOUCH BIT(0)
+#define KGSL_FLAG_WAKE_ON_TOUCH   BIT(0)
+#define KGSL_FLAG_SPARSE          BIT(1)
+#define KGSL_FLAG_USE_SHMEM       BIT(2)
+#define KGSL_FLAG_PROCESS_RECLAIM BIT(3)
 
 /*
  * "list" of event types for ftrace symbolic magic
  */
+
+#define KGSL_EVENT_TYPES \
+	{ KGSL_EVENT_RETIRED, "retired" }, \
+	{ KGSL_EVENT_CANCELLED, "cancelled" }
 
 #define KGSL_CONTEXT_FLAGS \
 	{ KGSL_CONTEXT_NO_GMEM_ALLOC, "NO_GMEM_ALLOC" }, \
@@ -70,7 +76,17 @@ enum kgsl_event_results {
 	{ KGSL_CONTEXT_SAVE_GMEM, "SAVE_GMEM" }, \
 	{ KGSL_CONTEXT_IFH_NOP, "IFH_NOP" }, \
 	{ KGSL_CONTEXT_SECURE, "SECURE" }, \
-	{ KGSL_CONTEXT_NO_SNAPSHOT, "NO_SNAPSHOT" }
+	{ KGSL_CONTEXT_NO_SNAPSHOT, "NO_SNAPSHOT" }, \
+	{ KGSL_CONTEXT_SPARSE, "SPARSE" }
+
+
+#define KGSL_CONTEXT_TYPES \
+	{ KGSL_CONTEXT_TYPE_ANY, "ANY" }, \
+	{ KGSL_CONTEXT_TYPE_GL, "GL" }, \
+	{ KGSL_CONTEXT_TYPE_CL, "CL" }, \
+	{ KGSL_CONTEXT_TYPE_C2D, "C2D" }, \
+	{ KGSL_CONTEXT_TYPE_RS, "RS" }, \
+	{ KGSL_CONTEXT_TYPE_VK, "VK" }
 
 #define KGSL_CONTEXT_ID(_context) \
 	((_context != NULL) ? (_context)->id : KGSL_MEMSTORE_GLOBAL)
@@ -97,9 +113,9 @@ struct kgsl_functable {
 	void (*regwrite)(struct kgsl_device *device,
 		unsigned int offsetwords, unsigned int value);
 	int (*idle)(struct kgsl_device *device);
+	bool (*isidle)(struct kgsl_device *device);
 	int (*suspend_context)(struct kgsl_device *device);
-	int (*first_open)(struct kgsl_device *device);
-	int (*last_close)(struct kgsl_device *device);
+	int (*init)(struct kgsl_device *device);
 	int (*start)(struct kgsl_device *device, int priority);
 	int (*stop)(struct kgsl_device *device);
 	int (*getproperty)(struct kgsl_device *device,
@@ -149,7 +165,7 @@ struct kgsl_functable {
 		struct kgsl_context *context);
 	void (*resume)(struct kgsl_device *device);
 	int (*regulator_enable)(struct kgsl_device *device);
-	bool (*prepare_for_power_off)(struct kgsl_device *device);
+	bool (*is_hw_collapsible)(struct kgsl_device *device);
 	void (*regulator_disable)(struct kgsl_device *device);
 	void (*pwrlevel_change_settings)(struct kgsl_device *device,
 		unsigned int prelevel, unsigned int postlevel, bool post);
@@ -158,6 +174,9 @@ struct kgsl_functable {
 		const char *name, struct clk *clk, bool on);
 	void (*gpu_model)(struct kgsl_device *device, char *str,
 		size_t bufsz);
+	void (*stop_fault_timer)(struct kgsl_device *device);
+	void (*dispatcher_halt)(struct kgsl_device *device);
+	void (*dispatcher_unhalt)(struct kgsl_device *device);
 	/**
 	 * @query_property_list: query the list of properties
 	 * supported by the device. If 'list' is NULL just return the total
@@ -167,11 +186,6 @@ struct kgsl_functable {
 	int (*query_property_list)(struct kgsl_device *device, u32 *list,
 		u32 count);
 	bool (*is_hwcg_on)(struct kgsl_device *device);
-	/** @gpu_clock_set: Target specific function to set gpu frequency */
-	int (*gpu_clock_set)(struct kgsl_device *device, u32 pwrlevel);
-	/** @gpu_bus_set: Target specific function to set gpu bandwidth */
-	int (*gpu_bus_set)(struct kgsl_device *device, int bus_level, u32 ab);
-	void (*deassert_gbif_halt)(struct kgsl_device *device);
 };
 
 struct kgsl_ioctl {
@@ -207,6 +221,18 @@ struct kgsl_memobj_node {
 	unsigned long priv;
 };
 
+/**
+ * struct kgsl_sparseobj_node - Sparse object descriptor
+ * @node: Local list node for the sparse cmdbatch
+ * @virt_id: Virtual ID to bind/unbind
+ * @obj:  struct kgsl_sparse_binding_object
+ */
+struct kgsl_sparseobj_node {
+	struct list_head node;
+	unsigned int virt_id;
+	struct kgsl_sparse_binding_object obj;
+};
+
 struct kgsl_device {
 	struct device *dev;
 	const char *name;
@@ -228,8 +254,8 @@ struct kgsl_device {
 	/* Starting kernel virtual address for QDSS GFX DBG register block */
 	void __iomem *qdss_gfx_virt;
 
-	struct kgsl_memdesc *memstore;
-	struct kgsl_memdesc *scratch;
+	struct kgsl_memdesc memstore;
+	struct kgsl_memdesc scratch;
 	const char *iomemname;
 
 	struct kgsl_mmu mmu;
@@ -252,9 +278,8 @@ struct kgsl_device {
 	uint32_t requested_state;
 
 	atomic_t active_cnt;
-	/** @total_mapped: To trace overall gpu memory usage */
-	atomic64_t total_mapped;
 
+	wait_queue_head_t wait_queue;
 	wait_queue_head_t active_cnt_wq;
 	struct platform_device *pdev;
 	struct dentry *d_debugfs;
@@ -264,23 +289,16 @@ struct kgsl_device {
 	struct {
 		void *ptr;
 		u32 size;
-		bool in_minidump;
 	} snapshot_memory;
 
 	struct kgsl_snapshot *snapshot;
-	/** @panic_nb: notifier block to capture GPU snapshot on kernel panic */
-	struct notifier_block panic_nb;
-	struct {
-		void *ptr;
-		u32 size;
-	} snapshot_memory_atomic;
 
 	u32 snapshot_faultcount;	/* Total number of faults since boot */
 	bool force_panic;		/* Force panic after snapshot dump */
 	bool skip_ib_capture;		/* Skip IB capture after snapshot */
 	bool prioritize_unrecoverable;	/* Overwrite with new GMU snapshots */
 	bool set_isdb_breakpoint;	/* Set isdb registers before snapshot */
-	bool snapshot_atomic;		/* To capture snapshot in atomic context*/
+
 	/* Use CP Crash dumper to get GPU snapshot*/
 	bool snapshot_crashdumper;
 	/* Use HOST side register reads to get GPU snapshot*/
@@ -295,31 +313,16 @@ struct kgsl_device {
 	int reset_counter; /* Track how many GPU core resets have occurred */
 	struct workqueue_struct *events_wq;
 
+	struct device *busmondev; /* pseudo dev for GPU BW voting governor */
+
 	/* Number of active contexts seen globally for this device */
 	int active_context_count;
-	struct kobject gpu_sysfs_kobj;
-	/** @icc_path: Interconnect path for scaling l3 frequency */
-	struct icc_path *l3_icc;
+	struct kobject *gpu_sysfs_kobj;
+	struct clk *l3_clk;
 	unsigned int l3_freq[MAX_L3_LEVELS];
 	unsigned int num_l3_pwrlevels;
 	/* store current L3 vote to determine if we should change our vote */
 	unsigned int cur_l3_pwrlevel;
-	/** @globals: List of global memory objects */
-	struct list_head globals;
-	/** @globlal_map: bitmap for global memory allocations */
-	unsigned long *global_map;
-	/* @qdss_desc: Memory descriptor for the QDSS region if applicable */
-	struct kgsl_memdesc *qdss_desc;
-	/* @qtimer_desc: Memory descriptor for the QDSS region if applicable */
-	struct kgsl_memdesc *qtimer_desc;
-	/** @event_groups: List of event groups for this device */
-	struct list_head event_groups;
-	/** @event_groups_lock: A R/W lock for the events group list */
-	rwlock_t event_groups_lock;
-	/** @speed_bin: Speed bin for the GPU device if applicable */
-	u32 speed_bin;
-	/** @gmu_fault: Set when a gmu or rgmu fault is encountered */
-	bool gmu_fault;
 	/** @timelines: Iterator for assigning IDs to timelines */
 	struct idr timelines;
 	/** @timelines_lock: Spinlock to protect the timelines idr */
@@ -328,6 +331,18 @@ struct kgsl_device {
 
 #define KGSL_MMU_DEVICE(_mmu) \
 	container_of((_mmu), struct kgsl_device, mmu)
+
+#define KGSL_DEVICE_COMMON_INIT(_dev) \
+	.hwaccess_gate = COMPLETION_INITIALIZER((_dev).hwaccess_gate),\
+	.halt_gate = COMPLETION_INITIALIZER((_dev).halt_gate),\
+	.idle_check_ws = __WORK_INITIALIZER((_dev).idle_check_ws,\
+			kgsl_idle_check),\
+	.context_idr = IDR_INIT((_dev).context_idr),\
+	.wait_queue = __WAIT_QUEUE_HEAD_INITIALIZER((_dev).wait_queue),\
+	.active_cnt_wq = __WAIT_QUEUE_HEAD_INITIALIZER((_dev).active_cnt_wq),\
+	.mutex = __MUTEX_INITIALIZER((_dev).mutex),\
+	.state = KGSL_STATE_NONE
+
 
 /**
  * enum bits for struct kgsl_context.priv
@@ -375,7 +390,6 @@ struct kgsl_process_private;
  * across preemption
  * @total_fault_count: number of times gpu faulted in this context
  * @last_faulted_cmd_ts: last faulted command batch timestamp
- * @gmu_registered: whether context is registered with gmu or not
  */
 struct kgsl_context {
 	struct kref refcount;
@@ -397,12 +411,6 @@ struct kgsl_context {
 	struct kgsl_mem_entry *user_ctxt_record;
 	unsigned int total_fault_count;
 	unsigned int last_faulted_cmd_ts;
-	bool gmu_registered;
-	/**
-	 * @gmu_dispatch_queue: dispatch queue id to which this context will be
-	 * submitted
-	 */
-	u32 gmu_dispatch_queue;
 };
 
 #define _context_comm(_c) \
@@ -437,7 +445,6 @@ struct kgsl_context {
  * @fd_count: Counter for the number of FDs for this process
  * @ctxt_count: Count for the number of contexts for this process
  * @ctxt_count_lock: Spinlock to protect ctxt_count
- * @frame_count: Count for the number of frames processed
  */
 struct kgsl_process_private {
 	unsigned long priv;
@@ -449,19 +456,37 @@ struct kgsl_process_private {
 	struct kgsl_pagetable *pagetable;
 	struct list_head list;
 	struct kobject kobj;
-	struct kobject kobj_memtype;
 	struct dentry *debug_root;
 	struct {
-		atomic64_t cur;
+		atomic_long_t cur;
 		uint64_t max;
 	} stats[KGSL_MEM_ENTRY_MAX];
-	atomic64_t gpumem_mapped;
+	atomic_long_t gpumem_mapped;
 	struct idr syncsource_idr;
 	spinlock_t syncsource_lock;
 	int fd_count;
 	atomic_t ctxt_count;
 	spinlock_t ctxt_count_lock;
-	atomic64_t frame_count;
+	/**
+	 * @state: state consisting KGSL_PROC_STATE and KGSL_PROC_PINNED_STATE
+	 */
+	unsigned long state;
+	/**
+	 * @reclaimed_page_cout: The number of pages reclaimed from this process
+	 */
+	atomic_t reclaimed_page_count;
+	/**
+	 * @fg_work: Work struct to schedule foreground work
+	 */
+	struct work_struct fg_work;
+	/**
+	 * @reclaim_lock: Mutex lock to protect KGSL_PROC_PINNED_STATE
+	 */
+	struct mutex reclaim_lock;
+	/**
+	 * @cmd_count: The number of cmds that are active for the process
+	 */
+	atomic_t cmd_count;
 };
 
 /**
@@ -499,6 +524,7 @@ struct kgsl_device_private {
  * @process: the process that caused the hang, if known.
  * @sysfs_read: Count of current reads via sysfs
  * @first_read: True until the snapshot read is started
+ * @gmu_fault: Snapshot collected when GMU fault happened
  * @recovered: True if GPU was recovered after previous snapshot
  */
 struct kgsl_snapshot {
@@ -522,6 +548,7 @@ struct kgsl_snapshot {
 	struct kgsl_process_private *process;
 	unsigned int sysfs_read;
 	bool first_read;
+	bool gmu_fault;
 	bool recovered;
 	struct kgsl_device *device;
 };
@@ -545,6 +572,40 @@ struct kgsl_snapshot_object {
 };
 
 struct kgsl_device *kgsl_get_device(int dev_idx);
+
+static inline void kgsl_process_add_stats(struct kgsl_process_private *priv,
+	unsigned int type, uint64_t size)
+{
+	u64 ret = atomic_long_add_return(size, &priv->stats[type].cur);
+
+	if (ret > priv->stats[type].max)
+		priv->stats[type].max = ret;
+	add_mm_counter(current->mm, MM_UNRECLAIMABLE, (size >> PAGE_SHIFT));
+}
+
+static inline void kgsl_process_sub_stats(struct kgsl_process_private *priv,
+	unsigned int type, uint64_t size)
+{
+	struct pid *pid_struct;
+	struct task_struct *task;
+	struct mm_struct *mm;
+
+	atomic_long_sub(size, &priv->stats[type].cur);
+	pid_struct = find_get_pid(pid_nr(priv->pid));
+	if (pid_struct) {
+		task = get_pid_task(pid_struct, PIDTYPE_PID);
+		if (task) {
+			mm = get_task_mm(task);
+			if (mm) {
+				add_mm_counter(mm, MM_UNRECLAIMABLE,
+					-(size >> PAGE_SHIFT));
+				mmput(mm);
+			}
+			put_task_struct(task);
+		}
+		put_pid(pid_struct);
+	}
+}
 
 static inline bool kgsl_is_register_offset(struct kgsl_device *device,
 				unsigned int offsetwords)
@@ -605,29 +666,11 @@ static inline int kgsl_state_is_awake(struct kgsl_device *device)
 	if (device->state == KGSL_STATE_ACTIVE ||
 		device->state == KGSL_STATE_AWARE)
 		return true;
+	else if (gmu_core_isenabled(device) &&
+			test_bit(GMU_CLK_ON, &device->gmu_core.flags))
+		return true;
 	else
 		return false;
-}
-
-static inline bool kgsl_state_is_nap_or_minbw(struct kgsl_device *device)
-{
-	if (device->state == KGSL_STATE_NAP ||
-		device->state == KGSL_STATE_MINBW)
-		return true;
-
-	return false;
-}
-
-/**
- * kgsl_start_idle_timer - Start the idle timer
- * @device: A KGSL device handle
- *
- * Start the idle timer to expire in 'interval_timeout' milliseconds
- */
-static inline void kgsl_start_idle_timer(struct kgsl_device *device)
-{
-	mod_timer(&device->idle_timer,
-			jiffies + msecs_to_jiffies(device->pwrctrl.interval_timeout));
 }
 
 int kgsl_readtimestamp(struct kgsl_device *device, void *priv,
@@ -642,16 +685,7 @@ void kgsl_device_platform_remove(struct kgsl_device *device);
 
 const char *kgsl_pwrstate_to_str(unsigned int state);
 
-/**
- * kgsl_device_snapshot_probe - add resources for the device GPU snapshot
- * @device: The device to initialize
- * @size: The size of the static region to allocate
- *
- * Allocate memory for a GPU snapshot for the specified device,
- * and create the sysfs files to manage it
- */
-void kgsl_device_snapshot_probe(struct kgsl_device *device, u32 size);
-
+int kgsl_device_snapshot_init(struct kgsl_device *device);
 void kgsl_device_snapshot(struct kgsl_device *device,
 			struct kgsl_context *context, bool gmu_fault);
 void kgsl_device_snapshot_close(struct kgsl_device *device);
@@ -659,48 +693,11 @@ void kgsl_device_snapshot_close(struct kgsl_device *device);
 void kgsl_events_init(void);
 void kgsl_events_exit(void);
 
-/**
- * kgsl_device_events_probe - Set up events for the KGSL device
- * @device: A KGSL GPU device handle
- *
- * Set up the list and lock for GPU events for this device
- */
-void kgsl_device_events_probe(struct kgsl_device *device);
-
-/**
- * kgsl_device_events_remove - Remove all event groups from the KGSL device
- * @device: A KGSL GPU device handle
- *
- * Remove all of the GPU event groups from the device and warn if any of them
- * still have events pending
- */
-void kgsl_device_events_remove(struct kgsl_device *device);
-
 void kgsl_context_detach(struct kgsl_context *context);
 
-/**
- * kgsl_del_event_group - Remove a GPU event group from a device
- * @device: A KGSL GPU device handle
- * @group: Event group to be removed
- *
- * Remove the specified group from the list of event groups on @device.
- */
-void kgsl_del_event_group(struct kgsl_device *device,
-		struct kgsl_event_group *group);
+void kgsl_del_event_group(struct kgsl_event_group *group);
 
-/**
- * kgsl_add_event_group - Add a new GPU event group
- * @device: A KGSL GPU device handle
- * @group: Pointer to the new group to add to the list
- * @context: Context that owns the group (or NULL for global)
- * @readtimestamp: Function pointer to the readtimestamp function to call when
- * processing events
- * @priv: Priv member to pass to the readtimestamp function
- * @fmt: The format string to use to build the event name
- * @...: Arguments for the format string
- */
-void kgsl_add_event_group(struct kgsl_device *device,
-		struct kgsl_event_group *group,
+void kgsl_add_event_group(struct kgsl_event_group *group,
 		struct kgsl_context *context, readtimestamp_func readtimestamp,
 		void *priv, const char *fmt, ...);
 
@@ -740,13 +737,8 @@ long kgsl_ioctl_copy_in(unsigned int kernel_cmd, unsigned int user_cmd,
 long kgsl_ioctl_copy_out(unsigned int kernel_cmd, unsigned int user_cmd,
 		unsigned long arg, unsigned char *ptr);
 
-/**
- * kgsl_context_type - Return a symbolic string for the context type
- * @type: Context type
- *
- * Return: Symbolic string representing the context type
- */
-const char *kgsl_context_type(int type);
+void kgsl_sparse_bind(struct kgsl_process_private *private,
+		struct kgsl_drawobj_sparse *sparse);
 
 /**
  * kgsl_context_put() - Release context reference count
@@ -987,17 +979,20 @@ int kgsl_of_property_read_ddrtype(struct device_node *node, const char *base,
  */
 int kgsl_query_property_list(struct kgsl_device *device, u32 *list, u32 count);
 
-static inline bool kgsl_mmu_has_feature(struct kgsl_device *device,
-		enum kgsl_mmu_feature feature)
-{
-	return test_bit(feature, &device->mmu.features);
-}
-
-static inline void kgsl_mmu_set_feature(struct kgsl_device *device,
-	      enum kgsl_mmu_feature feature)
-{
-	set_bit(feature, &device->mmu.features);
-}
+/**
+ * kgsl_get_bus_scale_table() - Get the bus scaling table from devicetree
+ * @device: kgsl device handle
+ *
+ * This function will try to find the correct bus table data from the device
+ * tree based on the the underlying ddr type. If no matching child is found,
+ * it will fallback to the first child node containing the bus scaling data.
+ * If no child is found, it will pass the current device node, hoping that
+ * bus scaling data is provided as properties of the current device node.
+ *
+ * Return: Pointer to the structure containing the parsed bus scaling data
+ */
+struct msm_bus_scale_pdata *kgsl_get_bus_scale_table(
+	struct kgsl_device *device);
 
 /**
  * struct kgsl_pwr_limit - limit structure for each client
@@ -1010,25 +1005,5 @@ struct kgsl_pwr_limit {
 	unsigned int level;
 	struct kgsl_device *device;
 };
-
-/**
- * kgsl_trace_gpu_mem_total - Overall gpu memory usage tracking which includes
- * process allocations, imported dmabufs and kgsl globals
- * @device: A KGSL device handle
- * @delta: delta of total mapped memory size
- */
-#ifdef CONFIG_TRACE_GPU_MEM
-static inline void kgsl_trace_gpu_mem_total(struct kgsl_device *device,
-						s64 delta)
-{
-	u64 total_size;
-
-	total_size = atomic64_add_return(delta, &device->total_mapped);
-	trace_gpu_mem_total(0, 0, total_size);
-}
-#else
-static inline void kgsl_trace_gpu_mem_total(struct kgsl_device *device,
-						s64 delta) {}
-#endif
 
 #endif  /* __KGSL_DEVICE_H */

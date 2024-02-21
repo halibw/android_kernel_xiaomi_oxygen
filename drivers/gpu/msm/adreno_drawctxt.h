@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Copyright (c) 2002,2007-2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2002,2007-2019, The Linux Foundation. All rights reserved.
  */
 #ifndef __ADRENO_DRAWCTXT_H
 #define __ADRENO_DRAWCTXT_H
@@ -32,6 +32,7 @@ struct kgsl_device_private;
  *			context
  * @drawqueue_head: Head of the drawqueue queue
  * @drawqueue_tail: Tail of the drawqueue queue
+ * @pending: Priority list node for the dispatcher list of pending contexts
  * @wq: Workqueue structure for contexts to sleep pending room in the queue
  * @waiting: Workqueue structure for contexts waiting for a timestamp or event
  * @timeout: Workqueue structure for contexts waiting to invalidate
@@ -60,6 +61,7 @@ struct adreno_context {
 	unsigned int drawqueue_head;
 	unsigned int drawqueue_tail;
 
+	struct plist_node pending;
 	wait_queue_head_t wq;
 	wait_queue_head_t waiting;
 	wait_queue_head_t timeout;
@@ -110,6 +112,9 @@ void adreno_drawctxt_detach(struct kgsl_context *context);
 
 void adreno_drawctxt_destroy(struct kgsl_context *context);
 
+void adreno_drawctxt_sched(struct kgsl_device *device,
+		struct kgsl_context *context);
+
 struct adreno_ringbuffer;
 int adreno_drawctxt_switch(struct adreno_device *adreno_dev,
 				struct adreno_ringbuffer *rb,
@@ -125,4 +130,16 @@ void adreno_drawctxt_invalidate(struct kgsl_device *device,
 void adreno_drawctxt_dump(struct kgsl_device *device,
 		struct kgsl_context *context);
 
+static struct adreno_context_type ctxt_type_table[] = {KGSL_CONTEXT_TYPES};
+
+static inline const char *get_api_type_str(unsigned int type)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(ctxt_type_table); i++) {
+		if (ctxt_type_table[i].type == type)
+			return ctxt_type_table[i].str;
+	}
+	return "UNKNOWN";
+}
 #endif  /* __ADRENO_DRAWCTXT_H */

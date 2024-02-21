@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2002,2007-2020, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2002,2007-2019, The Linux Foundation. All rights reserved.
  * Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #include <linux/slab.h>
 
 #include "a3xx_reg.h"
-#include "a5xx_reg.h"
 #include "a6xx_reg.h"
 #include "adreno.h"
 #include "adreno_iommu.h"
@@ -87,11 +86,11 @@ static unsigned int a3xx_vbif_unlock(struct adreno_device *adreno_dev,
 /* This function is only needed for A3xx targets */
 static unsigned int a3xx_cp_smmu_reg(struct adreno_device *adreno_dev,
 				unsigned int *cmds,
-				u32 reg,
+				enum kgsl_iommu_reg_map reg,
 				unsigned int num)
 {
 	unsigned int *start = cmds;
-	unsigned int offset = (A3XX_GPU_OFFSET + reg) >> 2;
+	unsigned int offset = (A3XX_GPU_OFFSET + kgsl_iommu_reg_list[reg]) >> 2;
 
 	*cmds++ = cp_packet(adreno_dev, CP_REG_WR_NO_CTXT, num + 1);
 	*cmds++ = offset;
@@ -105,7 +104,7 @@ static unsigned int a3xx_tlbiall(struct adreno_device *adreno_dev,
 {
 	unsigned int *start = cmds;
 	unsigned int tlbstatus = (A3XX_GPU_OFFSET +
-		KGSL_IOMMU_CTX_TLBSTATUS) >> 2;
+		kgsl_iommu_reg_list[KGSL_IOMMU_CTX_TLBSTATUS]) >> 2;
 
 	cmds += a3xx_cp_smmu_reg(adreno_dev, cmds, KGSL_IOMMU_CTX_TLBIALL, 1);
 	*cmds++ = 1;
@@ -119,17 +118,63 @@ static unsigned int a3xx_tlbiall(struct adreno_device *adreno_dev,
 	return cmds - start;
 }
 
-/* offset at which a nop command is placed in setstate */
-#define KGSL_IOMMU_SETSTATE_NOP_OFFSET	1024
 
-static unsigned int _adreno_iommu_set_pt_v2_a3xx(struct kgsl_device *device,
-					unsigned int *cmds_orig,
-					u64 ttbr0, u32 contextidr)
+/**
+ * _adreno_iommu_add_idle_cmds - Add pm4 packets for GPU idle
+ * @adreno_dev - Pointer to device structure
+ * @cmds - Pointer to memory where idle commands need to be added
+ */
+static inline int _adreno_iommu_add_idle_cmds(struct adreno_device *adreno_dev,
+							unsigned int *cmds)
 {
-	struct kgsl_iommu *iommu = KGSL_IOMMU_PRIV(device);
-	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
-	unsigned int *cmds = cmds_orig;
+	unsigned int *start = cmds;
 
+	cmds += cp_wait_for_idle(adreno_dev, cmds);
+
+	if (adreno_is_a3xx(adreno_dev))
+		cmds += cp_wait_for_me(adreno_dev, cmds);
+
+	return cmds - start;
+}
+
+/**
+ * adreno_iommu_set_apriv() - Generate commands to set/reset the APRIV
+ * @adreno_dev: Device on which the commands will execute
+ * @cmds: The memory pointer where commands are generated
+ * @set: If set then APRIV is set else reset
+ *
+ * Returns the number of commands generated
+ */
+static unsigned int adreno_iommu_set_apriv(struct adreno_device *adreno_dev,
+				unsigned int *cmds, int set)
+{
+	unsigned int *cmds_orig = cmds;
+
+	/* adreno 3xx doesn't have the CP_CNTL.APRIV field */
+	if (adreno_is_a3xx(adreno_dev))
+		return 0;
+
+	/* Targets with apriv control do not need to explicitly set the bit */
+	if (ADRENO_FEATURE(adreno_dev, ADRENO_APRIV))
+		return 0;
+
+	cmds += cp_wait_for_idle(adreno_dev, cmds);
+	cmds += cp_wait_for_me(adreno_dev, cmds);
+	*cmds++ = cp_register(adreno_dev, adreno_getreg(adreno_dev,
+				ADRENO_REG_CP_CNTL), 1);
+	if (set)
+		*cmds++ = 1;
+	else
+		*cmds++ = 0;
+
+	return cmds - cmds_orig;
+}
+
+static inline int _adreno_iommu_add_idle_indirect_cmds(
+			struct adreno_device *adreno_dev,
+			unsigned int *cmds, uint64_t nop_gpuaddr)
+{
+	unsigned int *start = cmds;
 	/*
 	 * Adding an indirect buffer ensures that the prefetch stalls until
 	 * the commands in indirect buffer have completed. We need to stall
@@ -137,18 +182,21 @@ static unsigned int _adreno_iommu_set_pt_v2_a3xx(struct kgsl_device *device,
 	 * because it provides stabler synchronization.
 	 */
 	cmds += cp_wait_for_me(adreno_dev, cmds);
-
-	if (!IS_ERR_OR_NULL(iommu->setstate)) {
-		*cmds++ = cp_mem_packet(adreno_dev,
-			CP_INDIRECT_BUFFER_PFE, 2, 1);
-		cmds += cp_gpuaddr(adreno_dev, cmds, iommu->setstate->gpuaddr +
-			KGSL_IOMMU_SETSTATE_NOP_OFFSET);
-		*cmds++ = 2;
-	}
-
+	*cmds++ = cp_mem_packet(adreno_dev, CP_INDIRECT_BUFFER_PFE, 2, 1);
+	cmds += cp_gpuaddr(adreno_dev, cmds, nop_gpuaddr);
+	*cmds++ = 2;
 	cmds += cp_wait_for_idle(adreno_dev, cmds);
+	return cmds - start;
+}
 
-	cmds += cp_wait_for_me(adreno_dev, cmds);
+static unsigned int _adreno_iommu_set_pt_v2_a3xx(struct kgsl_device *device,
+					unsigned int *cmds_orig,
+					u64 ttbr0, u32 contextidr)
+{
+	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
+	unsigned int *cmds = cmds_orig;
+
+	cmds += _adreno_iommu_add_idle_cmds(adreno_dev, cmds);
 
 	cmds += a3xx_vbif_lock(adreno_dev, cmds);
 
@@ -165,11 +213,8 @@ static unsigned int _adreno_iommu_set_pt_v2_a3xx(struct kgsl_device *device,
 
 	/* wait for me to finish the TLBI */
 	cmds += cp_wait_for_me(adreno_dev, cmds);
-	cmds += cp_wait_for_idle(adreno_dev, cmds);
 
-	/* Invalidate the state */
-	*cmds++ = cp_type3_packet(CP_INVALIDATE_STATE, 1);
-	*cmds++ = 0x7ffff;
+	cmds += _adreno_iommu_add_idle_cmds(adreno_dev, cmds);
 
 	return cmds - cmds_orig;
 }
@@ -182,29 +227,26 @@ static unsigned int _adreno_iommu_set_pt_v2_a5xx(struct kgsl_device *device,
 	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
 	unsigned int *cmds = cmds_orig;
 
+	cmds += _adreno_iommu_add_idle_cmds(adreno_dev, cmds);
+	cmds += cp_wait_for_me(adreno_dev, cmds);
+
 	/* CP switches the pagetable and flushes the Caches */
 	*cmds++ = cp_packet(adreno_dev, CP_SMMU_TABLE_UPDATE, 3);
 	*cmds++ = lower_32_bits(ttbr0);
 	*cmds++ = upper_32_bits(ttbr0);
 	*cmds++ = contextidr;
 
-
-	*cmds++ = cp_type7_packet(CP_WAIT_FOR_IDLE, 0);
-	*cmds++ = cp_type7_packet(CP_WAIT_FOR_ME, 0);
-	*cmds++ = cp_type4_packet(A5XX_CP_CNTL, 1);
-	*cmds++ = 1;
-
 	*cmds++ = cp_mem_packet(adreno_dev, CP_MEM_WRITE, 4, 1);
-	cmds += cp_gpuaddr(adreno_dev, cmds, (rb->pagetable_desc->gpuaddr +
+	cmds += cp_gpuaddr(adreno_dev, cmds, (rb->pagetable_desc.gpuaddr +
 		PT_INFO_OFFSET(ttbr0)));
 	*cmds++ = lower_32_bits(ttbr0);
 	*cmds++ = upper_32_bits(ttbr0);
 	*cmds++ = contextidr;
 
-	*cmds++ = cp_type7_packet(CP_WAIT_FOR_IDLE, 0);
-	*cmds++ = cp_type7_packet(CP_WAIT_FOR_ME, 0);
-	*cmds++ = cp_type4_packet(A5XX_CP_CNTL, 1);
-	*cmds++ = 0;
+	/* release all commands with wait_for_me */
+	cmds += cp_wait_for_me(adreno_dev, cmds);
+
+	cmds += _adreno_iommu_add_idle_cmds(adreno_dev, cmds);
 
 	return cmds - cmds_orig;
 }
@@ -217,6 +259,9 @@ static unsigned int _adreno_iommu_set_pt_v2_a6xx(struct kgsl_device *device,
 {
 	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
 	unsigned int *cmds = cmds_orig;
+
+	cmds += _adreno_iommu_add_idle_cmds(adreno_dev, cmds);
+	cmds += cp_wait_for_me(adreno_dev, cmds);
 
 	/* Clear performance counters during contect switches */
 	if (!adreno_dev->perfcounter) {
@@ -231,26 +276,17 @@ static unsigned int _adreno_iommu_set_pt_v2_a6xx(struct kgsl_device *device,
 	*cmds++ = contextidr;
 	*cmds++ = cb_num;
 
-	if (!ADRENO_FEATURE(adreno_dev, ADRENO_APRIV)) {
-		*cmds++ = cp_type7_packet(CP_WAIT_FOR_IDLE, 0);
-		*cmds++ = cp_type7_packet(CP_WAIT_FOR_CP_FLUSH, 0);
-		*cmds++ = cp_type4_packet(A6XX_CP_MISC_CNTL, 1);
-		*cmds++ = 1;
-	}
-
 	*cmds++ = cp_mem_packet(adreno_dev, CP_MEM_WRITE, 4, 1);
-	cmds += cp_gpuaddr(adreno_dev, cmds, (rb->pagetable_desc->gpuaddr +
+	cmds += cp_gpuaddr(adreno_dev, cmds, (rb->pagetable_desc.gpuaddr +
 		PT_INFO_OFFSET(ttbr0)));
 	*cmds++ = lower_32_bits(ttbr0);
 	*cmds++ = upper_32_bits(ttbr0);
 	*cmds++ = contextidr;
 
-	if (!ADRENO_FEATURE(adreno_dev, ADRENO_APRIV)) {
-		*cmds++ = cp_type7_packet(CP_WAIT_FOR_IDLE, 0);
-		*cmds++ = cp_type7_packet(CP_WAIT_FOR_CP_FLUSH, 0);
-		*cmds++ = cp_type4_packet(A6XX_CP_MISC_CNTL, 1);
-		*cmds++ = 0;
-	}
+	/* release all commands with wait_for_me */
+	cmds += cp_wait_for_me(adreno_dev, cmds);
+
+	cmds += _adreno_iommu_add_idle_cmds(adreno_dev, cmds);
 
 	/* Wait for performance counter clear to finish */
 	if (!adreno_dev->perfcounter) {
@@ -280,25 +316,36 @@ unsigned int adreno_iommu_set_pt_generate_cmds(
 	struct adreno_device *adreno_dev = ADRENO_RB_DEVICE(rb);
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct kgsl_iommu *iommu = KGSL_IOMMU_PRIV(device);
-	struct kgsl_iommu_context *ctx = &iommu->user_context;
+	struct kgsl_iommu_context *ctx = &iommu->ctx[KGSL_IOMMU_CONTEXT_USER];
 	u64 ttbr0;
 	u32 contextidr;
+	unsigned int *cmds_orig = cmds;
 
 	ttbr0 = kgsl_mmu_pagetable_get_ttbr0(pt);
 	contextidr = kgsl_mmu_pagetable_get_contextidr(pt);
 
+	cmds += adreno_iommu_set_apriv(adreno_dev, cmds, 1);
+
+	cmds += _adreno_iommu_add_idle_indirect_cmds(adreno_dev, cmds,
+		iommu->setstate.gpuaddr + KGSL_IOMMU_SETSTATE_NOP_OFFSET);
+
 	if (adreno_is_a6xx(adreno_dev))
-		return _adreno_iommu_set_pt_v2_a6xx(device, cmds,
+		cmds += _adreno_iommu_set_pt_v2_a6xx(device, cmds,
 					ttbr0, contextidr, rb,
 					ctx->cb_num);
 	else if (adreno_is_a5xx(adreno_dev))
-		return _adreno_iommu_set_pt_v2_a5xx(device, cmds,
+		cmds += _adreno_iommu_set_pt_v2_a5xx(device, cmds,
 					ttbr0, contextidr, rb);
 	else if (adreno_is_a3xx(adreno_dev))
-		return _adreno_iommu_set_pt_v2_a3xx(device, cmds,
+		cmds += _adreno_iommu_set_pt_v2_a3xx(device, cmds,
 					ttbr0, contextidr);
 
-	return 0;
+	/* invalidate all base pointers */
+	cmds += cp_invalidate_state(adreno_dev, cmds);
+
+	cmds += adreno_iommu_set_apriv(adreno_dev, cmds, 0);
+
+	return cmds - cmds_orig;
 }
 
 /**
@@ -422,23 +469,18 @@ void adreno_iommu_init(struct adreno_device *adreno_dev)
 	if (kgsl_mmu_get_mmutype(device) == KGSL_MMU_TYPE_NONE)
 		return;
 
-	if (!adreno_is_a3xx(adreno_dev))
-		return;
-
 	/*
-	 * 3xx requres a nop in an indirect buffer when switching
+	 * A nop is required in an indirect buffer when switching
 	 * pagetables in-stream
 	 */
-	if (IS_ERR_OR_NULL(iommu->setstate)) {
-		iommu->setstate = kgsl_allocate_global(device, PAGE_SIZE,
-			0, KGSL_MEMFLAGS_GPUREADONLY, 0, "setstate");
 
-		kgsl_sharedmem_writel(iommu->setstate,
-			KGSL_IOMMU_SETSTATE_NOP_OFFSET,
-			cp_type3_packet(CP_NOP, 1));
-	}
+	kgsl_sharedmem_writel(device, &iommu->setstate,
+				KGSL_IOMMU_SETSTATE_NOP_OFFSET,
+				cp_packet(adreno_dev, CP_NOP, 1));
 
-	kgsl_mmu_set_feature(device, KGSL_MMU_NEED_GUARD_PAGE);
+	/* Enable guard page MMU feature for A3xx and A4xx targets only */
+	if (adreno_is_a3xx(adreno_dev))
+		device->mmu.features |= KGSL_MMU_NEED_GUARD_PAGE;
 }
 
 /**

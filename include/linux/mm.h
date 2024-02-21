@@ -3109,5 +3109,22 @@ static inline int seal_check_future_write(int seals, struct vm_area_struct *vma)
 	return 0;
 }
 
+#ifdef CONFIG_ARCH_MSM8953
+struct reclaim_param {
+        struct vm_area_struct *vma;
+        /* Number of pages scanned */
+        int nr_scanned;
+        /* max pages to reclaim */
+        int nr_to_reclaim;
+        /* pages reclaimed */
+        int nr_reclaimed;
+};
+
+extern int reclaim_address_space(struct address_space *mapping,
+                struct reclaim_param *rp);
+extern int proc_reclaim_notifier_register(struct notifier_block *nb);
+extern int proc_reclaim_notifier_unregister(struct notifier_block *nb);
+#endif
+
 #endif /* __KERNEL__ */
 #endif /* _LINUX_MM_H */

@@ -3,21 +3,18 @@
  * Copyright (c) 2017-2021, The Linux Foundation. All rights reserved.
  */
 
-#include <linux/clk/qcom.h>
-#include <linux/io.h>
+#include <linux/firmware.h>
 #include <linux/of.h>
 #include <linux/of_fdt.h>
-#include <linux/of_device.h>
-#include <linux/regulator/consumer.h>
-#include <linux/soc/qcom/llcc-qcom.h>
+#include <soc/qcom/subsystem_restart.h>
+#include <linux/clk/qcom.h>
 
 #include "adreno.h"
 #include "adreno_a6xx.h"
-#include "adreno_a6xx_hwsched.h"
+#include "adreno_llc.h"
 #include "adreno_pm4types.h"
 #include "adreno_trace.h"
 #include "kgsl_trace.h"
-#include "kgsl_util.h"
 
 /* IFPC & Preemption static powerup restore list */
 static u32 a6xx_pwrup_reglist[] = {
@@ -49,7 +46,6 @@ static u32 a6xx_pwrup_reglist[] = {
 	A6XX_SP_NC_MODE_CNTL,
 	A6XX_PC_DBG_ECO_CNTL,
 	A6XX_RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE,
-	A6XX_UCHE_GBIF_GX_CONFIG,
 };
 
 /* IFPC only static powerup restore list */
@@ -92,7 +88,7 @@ static u32 a6xx_ifpc_pwrup_reglist[] = {
 	A6XX_CP_AHB_CNTL,
 };
 
-/* Applicable to a620, a642, a642l, a650 and a660 */
+/* Applicable to a620 and a650 */
 static u32 a650_ifpc_pwrup_reglist[] = {
 	A6XX_CP_PROTECT_REG+32,
 	A6XX_CP_PROTECT_REG+33,
@@ -112,140 +108,80 @@ static u32 a650_ifpc_pwrup_reglist[] = {
 	A6XX_CP_PROTECT_REG+47,
 };
 
-/* Applicable to a620, a635, a650 and a660 */
 static u32 a650_pwrup_reglist[] = {
-	A6XX_CP_PROTECT_REG + 47,          /* Programmed for infinite span */
+	A6XX_RBBM_GBIF_CLIENT_QOS_CNTL,
 	A6XX_TPL1_BICUBIC_WEIGHTS_TABLE_0,
 	A6XX_TPL1_BICUBIC_WEIGHTS_TABLE_1,
 	A6XX_TPL1_BICUBIC_WEIGHTS_TABLE_2,
 	A6XX_TPL1_BICUBIC_WEIGHTS_TABLE_3,
 	A6XX_TPL1_BICUBIC_WEIGHTS_TABLE_4,
-	A6XX_UCHE_CMDQ_CONFIG,
 };
 
+/* Applicable to a640 and a680 */
+static u32 a640_pwrup_reglist[] = {
+	A6XX_RBBM_GBIF_CLIENT_QOS_CNTL,
+};
+
+/* Applicable to a630 */
+static u32 a630_pwrup_reglist[] = {
+	A6XX_RBBM_VBIF_CLIENT_QOS_CNTL,
+};
+
+/* Applicable to a615 family */
 static u32 a615_pwrup_reglist[] = {
+	A6XX_RBBM_VBIF_CLIENT_QOS_CNTL,
 	A6XX_UCHE_GBIF_GX_CONFIG,
 };
 
-static int a6xx_get_cp_init_cmds(struct adreno_device *adreno_dev);
+/* Applicable to a612 */
+static u32 a612_pwrup_reglist[] = {
+	A6XX_RBBM_GBIF_CLIENT_QOS_CNTL,
+	A6XX_RBBM_PERFCTR_CNTL,
+};
 
-static int a6xx_gmu_wrapper_init(struct adreno_device *adreno_dev)
+static void _update_always_on_regs(struct adreno_device *adreno_dev)
+{
+	struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
+	unsigned int *const regs = gpudev->reg_offsets->offsets;
+
+	regs[ADRENO_REG_RBBM_ALWAYSON_COUNTER_LO] =
+		A6XX_CP_ALWAYS_ON_COUNTER_LO;
+	regs[ADRENO_REG_RBBM_ALWAYSON_COUNTER_HI] =
+		A6XX_CP_ALWAYS_ON_COUNTER_HI;
+}
+
+static void a6xx_init(struct adreno_device *adreno_dev)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-	struct resource *res;
 
-	if (adreno_dev->gmu_wrapper_virt)
-		return 0;
+	adreno_dev->highest_bank_bit = 13;
+	of_property_read_u32(device->pdev->dev.of_node,
+		"qcom,highest-bank-bit", &adreno_dev->highest_bank_bit);
 
-	res = platform_get_resource_byname(device->pdev,
-		IORESOURCE_MEM, "gmu_wrapper");
-	if (!res) {
-		dev_err(device->dev, "gmu_wrapper platform_get_resource_byname failed\n");
-		return -ENODEV;
-	}
+	if (WARN(adreno_dev->highest_bank_bit < 13 ||
+			adreno_dev->highest_bank_bit > 16,
+			"The highest-bank-bit property is invalid\n"))
+		adreno_dev->highest_bank_bit =
+			clamp_t(unsigned int, adreno_dev->highest_bank_bit,
+				13, 16);
 
-	adreno_dev->gmu_wrapper_base = res->start - device->reg_phys;
-	adreno_dev->gmu_wrapper_virt = devm_ioremap(&device->pdev->dev,
-		res->start, resource_size(res));
-
-	if (!adreno_dev->gmu_wrapper_virt) {
-		dev_err(device->dev, "gmu_wrapper ioremap failed\n");
-		return -ENODEV;
-	}
-
-	return 0;
-}
-
-static int match_name(struct device *dev, void *data)
-{
-	struct device *parent = data;
-
-	return (!strcmp(dev_name(dev), dev_name(parent)));
-}
-
-static void find_ddr_qos_device(struct adreno_device *adreno_dev)
-{
-	struct device *devfreq_dev, *ddr_qos_dev;
-	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-
-	if (device->pwrctrl.ddr_qos_devfreq)
-		return;
-
-	ddr_qos_dev = bus_find_device_by_name(&platform_bus_type, NULL,
-			"soc:qcom,kgsl-ddr-qos");
-
-	if (!ddr_qos_dev)
-		return;
-
-	/* Devfreq device has the same name as its parent device */
-	devfreq_dev = device_find_child(ddr_qos_dev, ddr_qos_dev, match_name);
-	if (!devfreq_dev)
-		return;
-
-	device->pwrctrl.ddr_qos_devfreq = container_of(devfreq_dev,
-					struct devfreq, dev);
-}
-
-int a6xx_init(struct adreno_device *adreno_dev)
-{
-	const struct adreno_a6xx_core *a6xx_core = to_a6xx_core(adreno_dev);
-
-	adreno_dev->highest_bank_bit = a6xx_core->highest_bank_bit;
-
-	/* If the memory type is DDR 4, override the existing configuration */
-	if (of_fdt_get_ddrtype() == 0x7) {
-		if (adreno_is_a642(adreno_dev) ||
-			adreno_is_a642l(adreno_dev) ||
-			adreno_is_a643(adreno_dev))
-			adreno_dev->highest_bank_bit = 14;
-		else if ((adreno_is_a650(adreno_dev) ||
-				adreno_is_a660(adreno_dev)))
-			adreno_dev->highest_bank_bit = 15;
-	}
+	/* LP DDR4 highest bank bit is different and needs to be overridden */
+	if (adreno_is_a650(adreno_dev) && of_fdt_get_ddrtype() == 0x7)
+		adreno_dev->highest_bank_bit = 15;
 
 	a6xx_crashdump_init(adreno_dev);
 
-	if (IS_ERR_OR_NULL(adreno_dev->pwrup_reglist)) {
-		adreno_dev->pwrup_reglist =
-				kgsl_allocate_global(KGSL_DEVICE(adreno_dev),
-					PAGE_SIZE, 0, 0, KGSL_MEMDESC_PRIVILEGED,
-					"powerup_register_list");
-		if (IS_ERR(adreno_dev->pwrup_reglist))
-			return PTR_ERR(adreno_dev->pwrup_reglist);
-	}
+	/*
+	 * If the GMU is not enabled, rewrite the offset for the always on
+	 * counters to point to the CP always on instead of GMU always on
+	 */
+	if (!gmu_core_isenabled(device))
+		_update_always_on_regs(adreno_dev);
 
-	find_ddr_qos_device(adreno_dev);
-
-	return a6xx_get_cp_init_cmds(adreno_dev);
+	kgsl_allocate_global(device, &adreno_dev->pwrup_reglist,
+		PAGE_SIZE, 0, KGSL_MEMDESC_CONTIG | KGSL_MEMDESC_PRIVILEGED,
+		"powerup_register_list");
 }
-
-static int a6xx_holi_init(struct adreno_device *adreno_dev)
-{
-	const struct adreno_a6xx_core *a6xx_core = to_a6xx_core(adreno_dev);
-	int ret;
-
-	ret = a6xx_gmu_wrapper_init(adreno_dev);
-	if (ret)
-		return ret;
-
-	adreno_dev->highest_bank_bit = a6xx_core->highest_bank_bit;
-
-	a6xx_crashdump_init(adreno_dev);
-
-	if (IS_ERR_OR_NULL(adreno_dev->pwrup_reglist)) {
-		adreno_dev->pwrup_reglist =
-				kgsl_allocate_global(KGSL_DEVICE(adreno_dev),
-					PAGE_SIZE, 0, 0, KGSL_MEMDESC_PRIVILEGED,
-					"powerup_register_list");
-		if (IS_ERR(adreno_dev->pwrup_reglist))
-			return PTR_ERR(adreno_dev->pwrup_reglist);
-	}
-
-	find_ddr_qos_device(adreno_dev);
-
-	return a6xx_get_cp_init_cmds(adreno_dev);
-}
-
 
 static void a6xx_protect_init(struct adreno_device *adreno_dev)
 {
@@ -278,6 +214,24 @@ static void a6xx_protect_init(struct adreno_device *adreno_dev)
 	}
 }
 
+static void a6xx_enable_64bit(struct adreno_device *adreno_dev)
+{
+	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+
+	kgsl_regwrite(device, A6XX_CP_ADDR_MODE_CNTL, 0x1);
+	kgsl_regwrite(device, A6XX_VSC_ADDR_MODE_CNTL, 0x1);
+	kgsl_regwrite(device, A6XX_GRAS_ADDR_MODE_CNTL, 0x1);
+	kgsl_regwrite(device, A6XX_RB_ADDR_MODE_CNTL, 0x1);
+	kgsl_regwrite(device, A6XX_PC_ADDR_MODE_CNTL, 0x1);
+	kgsl_regwrite(device, A6XX_HLSQ_ADDR_MODE_CNTL, 0x1);
+	kgsl_regwrite(device, A6XX_VFD_ADDR_MODE_CNTL, 0x1);
+	kgsl_regwrite(device, A6XX_VPC_ADDR_MODE_CNTL, 0x1);
+	kgsl_regwrite(device, A6XX_UCHE_ADDR_MODE_CNTL, 0x1);
+	kgsl_regwrite(device, A6XX_SP_ADDR_MODE_CNTL, 0x1);
+	kgsl_regwrite(device, A6XX_TPL1_ADDR_MODE_CNTL, 0x1);
+	kgsl_regwrite(device, A6XX_RBBM_SECVID_TSB_ADDR_MODE_CNTL, 0x1);
+}
+
 static inline unsigned int
 __get_rbbm_clock_cntl_on(struct adreno_device *adreno_dev)
 {
@@ -298,8 +252,6 @@ __get_gmu_ao_cgc_mode_cntl(struct adreno_device *adreno_dev)
 		return 0x00000022;
 	else if (adreno_is_a615_family(adreno_dev))
 		return 0x00000222;
-	else if (adreno_is_a660(adreno_dev))
-		return 0x00020000;
 	else
 		return 0x00020202;
 }
@@ -335,77 +287,6 @@ static unsigned int __get_gmu_wfi_config(struct adreno_device *adreno_dev)
 	return 0x00000000;
 }
 
-static bool __disable_cx_regulator_wait(struct regulator *reg,
-				struct kgsl_device *device, u32 timeout)
-{
-	ktime_t tout = ktime_add_us(ktime_get(), timeout * 1000);
-	unsigned int val;
-	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
-
-	regulator_disable(reg);
-
-	if (IS_ENABLED(CONFIG_ARM_SMMU_POWER_ALWAYS_ON))
-		return true;
-
-	for (;;) {
-		if (adreno_is_a619_holi(adreno_dev))
-			adreno_read_gmu_wrapper(adreno_dev,
-					A6XX_GPU_CC_CX_GDSCR, &val);
-		else
-			gmu_core_regread(device, A6XX_GPU_CC_CX_GDSCR, &val);
-
-		if (!(val & BIT(31)))
-			return true;
-
-		if (ktime_compare(ktime_get(), tout) > 0) {
-			if (adreno_is_a619_holi(adreno_dev))
-				adreno_read_gmu_wrapper(adreno_dev,
-						A6XX_GPU_CC_CX_GDSCR, &val);
-			else
-				gmu_core_regread(device, A6XX_GPU_CC_CX_GDSCR,
-							&val);
-			return (!(val & BIT(31)));
-		}
-
-		usleep_range((100 >> 2) + 1, 100);
-	}
-}
-
-void a6xx_cx_regulator_disable_wait(struct regulator *reg,
-				struct kgsl_device *device, u32 timeout)
-{
-	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
-
-	if (IS_ERR_OR_NULL(reg))
-		return;
-
-	if (ADRENO_QUIRK(adreno_dev, ADRENO_QUIRK_CX_GDSC))
-		regulator_set_mode(reg, REGULATOR_MODE_IDLE);
-
-	if (!__disable_cx_regulator_wait(reg, device, timeout)) {
-		dev_err(device->dev, "GPU CX wait timeout. Dumping CX votes:\n");
-		/* Dump the cx regulator consumer list */
-#if defined(CONFIG_COMMON_CLK)
-		qcom_clk_dump(NULL, reg, false);
-#endif
-	}
-
-	if (ADRENO_QUIRK(adreno_dev, ADRENO_QUIRK_CX_GDSC))
-		regulator_set_mode(reg, REGULATOR_MODE_NORMAL);
-}
-
-static void set_holi_sptprac_clock(struct adreno_device *adreno_dev, bool enable)
-{
-	u32 val = 0;
-
-	adreno_read_gmu_wrapper(adreno_dev,
-			A6XX_GPU_GMU_GX_SPTPRAC_CLOCK_CONTROL, &val);
-	val &= ~1;
-	adreno_write_gmu_wrapper(adreno_dev,
-			A6XX_GPU_GMU_GX_SPTPRAC_CLOCK_CONTROL,
-			val | (enable ? 1 : 0));
-}
-
 static void a6xx_hwcg_set(struct adreno_device *adreno_dev, bool on)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
@@ -413,7 +294,7 @@ static void a6xx_hwcg_set(struct adreno_device *adreno_dev, bool on)
 	unsigned int value;
 	int i;
 
-	if (!adreno_dev->hwcg_enabled)
+	if (!test_bit(ADRENO_HWCG_CTRL, &adreno_dev->pwrctrl_flag))
 		on = false;
 
 	if (gmu_core_isenabled(device)) {
@@ -445,15 +326,10 @@ static void a6xx_hwcg_set(struct adreno_device *adreno_dev, bool on)
 		!adreno_is_a610(adreno_dev) && !(adreno_is_a702(adreno_dev)))
 		gmu_core_regrmw(device,
 			A6XX_GPU_GMU_GX_SPTPRAC_CLOCK_CONTROL, 1, 0);
-	else if (adreno_is_a619_holi(adreno_dev))
-		set_holi_sptprac_clock(adreno_dev, false);
 
 	for (i = 0; i < a6xx_core->hwcg_count; i++)
 		kgsl_regwrite(device, a6xx_core->hwcg[i].offset,
 			on ? a6xx_core->hwcg[i].value : 0);
-
-	/* GBIF L2 CGC control is not part of the UCHE */
-	kgsl_regrmw(device, A6XX_UCHE_GBIF_GX_CONFIG, 0x70000, on ? 2 : 0);
 
 	/*
 	 * Enable SP clock after programming HWCG registers.
@@ -464,8 +340,6 @@ static void a6xx_hwcg_set(struct adreno_device *adreno_dev, bool on)
 		!adreno_is_a610(adreno_dev) && !adreno_is_a702(adreno_dev))
 		gmu_core_regrmw(device,
 			A6XX_GPU_GMU_GX_SPTPRAC_CLOCK_CONTROL, 0, 1);
-	else if (adreno_is_a619_holi(adreno_dev))
-		set_holi_sptprac_clock(adreno_dev, true);
 
 	/* enable top level HWCG */
 	kgsl_regwrite(device, A6XX_RBBM_CLOCK_CNTL,
@@ -483,7 +357,7 @@ struct a6xx_reglist_list {
 static void a6xx_patch_pwrup_reglist(struct adreno_device *adreno_dev)
 {
 	struct a6xx_reglist_list reglist[4];
-	void *ptr = adreno_dev->pwrup_reglist->hostptr;
+	void *ptr = adreno_dev->pwrup_reglist.hostptr;
 	struct cpu_gpu_lock *lock = ptr;
 	int items = 0, i, j;
 	u32 *dest = ptr + sizeof(*lock);
@@ -502,9 +376,15 @@ static void a6xx_patch_pwrup_reglist(struct adreno_device *adreno_dev)
 	reglist[items++] = REGLIST(a6xx_pwrup_reglist);
 
 	/* Add target specific registers */
-	if (adreno_is_a615_family(adreno_dev))
+	if (adreno_is_a612(adreno_dev))
+		reglist[items++] = REGLIST(a612_pwrup_reglist);
+	else if (adreno_is_a615_family(adreno_dev))
 		reglist[items++] = REGLIST(a615_pwrup_reglist);
-	else if (adreno_is_a650_family(adreno_dev))
+	else if (adreno_is_a630(adreno_dev))
+		reglist[items++] = REGLIST(a630_pwrup_reglist);
+	else if (adreno_is_a640(adreno_dev) || adreno_is_a680(adreno_dev))
+		reglist[items++] = REGLIST(a640_pwrup_reglist);
+	else if (adreno_is_a650(adreno_dev) || adreno_is_a620(adreno_dev))
 		reglist[items++] = REGLIST(a650_pwrup_reglist);
 
 	/*
@@ -522,22 +402,6 @@ static void a6xx_patch_pwrup_reglist(struct adreno_device *adreno_dev)
 		lock->list_length += reglist[i].count * 2;
 	}
 
-	if (adreno_is_a630(adreno_dev)) {
-		*dest++ = A6XX_RBBM_VBIF_CLIENT_QOS_CNTL;
-		kgsl_regread(KGSL_DEVICE(adreno_dev),
-			A6XX_RBBM_VBIF_CLIENT_QOS_CNTL, dest++);
-	} else {
-		*dest++ = A6XX_RBBM_GBIF_CLIENT_QOS_CNTL;
-		kgsl_regread(KGSL_DEVICE(adreno_dev),
-			A6XX_RBBM_GBIF_CLIENT_QOS_CNTL, dest++);
-	}
-
-	lock->list_length += 2;
-
-	*dest++ = A6XX_RBBM_PERFCTR_CNTL;
-	*dest++ = 1;
-	lock->list_length += 2;
-
 	/*
 	 * The overall register list is composed of
 	 * 1. Static IFPC-only registers
@@ -552,79 +416,28 @@ static void a6xx_patch_pwrup_reglist(struct adreno_device *adreno_dev)
 	lock->list_offset = list_offset;
 }
 
-
-static void a6xx_llc_configure_gpu_scid(struct adreno_device *adreno_dev);
-static void a6xx_llc_configure_gpuhtw_scid(struct adreno_device *adreno_dev);
-static void a6xx_llc_enable_overrides(struct adreno_device *adreno_dev);
-
-static void a6xx_set_secvid(struct kgsl_device *device)
-{
-	static bool set;
-
-	if (set || !device->mmu.secured)
-		return;
-
-	kgsl_regwrite(device, A6XX_RBBM_SECVID_TSB_CNTL, 0x0);
-	kgsl_regwrite(device, A6XX_RBBM_SECVID_TSB_TRUSTED_BASE_LO,
-		lower_32_bits(KGSL_IOMMU_SECURE_BASE(&device->mmu)));
-	kgsl_regwrite(device, A6XX_RBBM_SECVID_TSB_TRUSTED_BASE_HI,
-		upper_32_bits(KGSL_IOMMU_SECURE_BASE(&device->mmu)));
-	kgsl_regwrite(device, A6XX_RBBM_SECVID_TSB_TRUSTED_SIZE,
-		KGSL_IOMMU_SECURE_SIZE);
-
-	if (ADRENO_QUIRK(ADRENO_DEVICE(device), ADRENO_QUIRK_SECVID_SET_ONCE))
-		set = true;
-}
-
-static void a6xx_deassert_gbif_halt(struct adreno_device *adreno_dev)
-{
-	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-
-	kgsl_regwrite(device, A6XX_GBIF_HALT, 0x0);
-
-	if (adreno_is_a619_holi(adreno_dev))
-		kgsl_regwrite(device, A6XX_RBBM_GPR0_CNTL, 0x0);
-	else
-		kgsl_regwrite(device, A6XX_RBBM_GBIF_HALT, 0x0);
-}
-
 /*
- * Some targets support marking certain transactions as always privileged which
- * allows us to mark more memory as privileged without having to explicitly set
- * the APRIV bit.  For those targets, choose the following transactions to be
- * privileged by default:
- * CDWRITE     [6:6] - Crashdumper writes
- * CDREAD      [5:5] - Crashdumper reads
- * RBRPWB      [3:3] - RPTR shadow writes
- * RBPRIVLEVEL [2:2] - Memory accesses from PM4 packets in the ringbuffer
- * RBFETCH     [1:1] - Ringbuffer reads
+ * a6xx_start() - Device start
+ * @adreno_dev: Pointer to adreno device
+ *
+ * a6xx device start
  */
-#define A6XX_APRIV_DEFAULT \
-	((1 << 6) | (1 << 5) | (1 << 3) | (1 << 2) | (1 << 1))
-
-void a6xx_start(struct adreno_device *adreno_dev)
+static void a6xx_start(struct adreno_device *adreno_dev)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	const struct adreno_a6xx_core *a6xx_core = to_a6xx_core(adreno_dev);
-	unsigned int mal, mode, hbb_hi = 0, hbb_lo = 0;
+	unsigned int bit, lower_bit, mal, mode, upper_bit;
 	unsigned int uavflagprd_inv;
 	unsigned int amsbc = 0;
 	unsigned int rgb565_predicator = 0;
 	static bool patch_reglist;
 
-	/* Enable 64 bit addressing */
-	kgsl_regwrite(device, A6XX_CP_ADDR_MODE_CNTL, 0x1);
-	kgsl_regwrite(device, A6XX_VSC_ADDR_MODE_CNTL, 0x1);
-	kgsl_regwrite(device, A6XX_GRAS_ADDR_MODE_CNTL, 0x1);
-	kgsl_regwrite(device, A6XX_RB_ADDR_MODE_CNTL, 0x1);
-	kgsl_regwrite(device, A6XX_PC_ADDR_MODE_CNTL, 0x1);
-	kgsl_regwrite(device, A6XX_HLSQ_ADDR_MODE_CNTL, 0x1);
-	kgsl_regwrite(device, A6XX_VFD_ADDR_MODE_CNTL, 0x1);
-	kgsl_regwrite(device, A6XX_VPC_ADDR_MODE_CNTL, 0x1);
-	kgsl_regwrite(device, A6XX_UCHE_ADDR_MODE_CNTL, 0x1);
-	kgsl_regwrite(device, A6XX_SP_ADDR_MODE_CNTL, 0x1);
-	kgsl_regwrite(device, A6XX_TPL1_ADDR_MODE_CNTL, 0x1);
-	kgsl_regwrite(device, A6XX_RBBM_SECVID_TSB_ADDR_MODE_CNTL, 0x1);
+	/* runtime adjust callbacks based on feature sets */
+	if (!gmu_core_isenabled(device))
+		/* Legacy idle management if gmu is disabled */
+		ADRENO_GPU_DEVICE(adreno_dev)->hw_isidle = NULL;
+	/* enable hardware clockgating */
+	a6xx_hwcg_set(adreno_dev, true);
 
 	/* Set up VBIF registers from the GPU core definition */
 	adreno_reglist_write(adreno_dev, a6xx_core->vbif,
@@ -665,9 +478,8 @@ void a6xx_start(struct adreno_device *adreno_dev)
 	kgsl_regwrite(device, A6XX_UCHE_FILTER_CNTL, 0x804);
 	kgsl_regwrite(device, A6XX_UCHE_CACHE_WAYS, 0x4);
 
-	/* ROQ sizes are twice as big on a640/a680 than on a630 */
-	if ((ADRENO_GPUREV(adreno_dev) >= ADRENO_REV_A640) &&
-		!adreno_is_a702(adreno_dev)) {
+	if (adreno_is_a640_family(adreno_dev) ||
+		adreno_is_a650_family(adreno_dev)) {
 		kgsl_regwrite(device, A6XX_CP_ROQ_THRESHOLDS_2, 0x02000140);
 		kgsl_regwrite(device, A6XX_CP_ROQ_THRESHOLDS_1, 0x8040362C);
 	} else if (adreno_is_a612(adreno_dev) || adreno_is_a610(adreno_dev) ||
@@ -678,9 +490,6 @@ void a6xx_start(struct adreno_device *adreno_dev)
 		kgsl_regwrite(device, A6XX_CP_ROQ_THRESHOLDS_2, 0x010000C0);
 		kgsl_regwrite(device, A6XX_CP_ROQ_THRESHOLDS_1, 0x8040362C);
 	}
-
-	if (adreno_is_a660(adreno_dev))
-		kgsl_regwrite(device, A6XX_CP_LPAC_PROG_FIFO_SIZE, 0x00000020);
 
 	if (adreno_is_a612(adreno_dev) || adreno_is_a610(adreno_dev)) {
 		/* For A612 and A610 Mem pool size is reduced to 48 */
@@ -743,35 +552,27 @@ void a6xx_start(struct adreno_device *adreno_dev)
 		break;
 	}
 
-	/*
-	 * For macrotiling change on a680,  will affect RB, SP and TP
-	 * 0 means UBWC 3.0, 1 means UBWC 3.1
-	 */
-	if (adreno_is_a680(adreno_dev))
-		kgsl_regwrite(device, A6XX_RBBM_NC_MODE_CNTL, 1);
-
-	if (!WARN_ON(!adreno_dev->highest_bank_bit)) {
-		hbb_lo = (adreno_dev->highest_bank_bit - 13) & 3;
-		hbb_hi = ((adreno_dev->highest_bank_bit - 13) >> 2) & 1;
-	}
-
+	bit = adreno_dev->highest_bank_bit ?
+		adreno_dev->highest_bank_bit - 13 : 0;
+	lower_bit = bit & 0x3;
+	upper_bit = (bit >> 0x2) & 1;
 	mal = (mal == 64) ? 1 : 0;
 
 	uavflagprd_inv = (adreno_is_a650_family(adreno_dev)) ? 2 : 0;
 
 	kgsl_regwrite(device, A6XX_RB_NC_MODE_CNTL, (rgb565_predicator << 11)|
-				(hbb_hi << 10) | (amsbc << 4) | (mal << 3) |
-				(hbb_lo << 1) | mode);
+				(upper_bit << 10) | (amsbc << 4) | (mal << 3) |
+				(lower_bit << 1) | mode);
 
-	kgsl_regwrite(device, A6XX_TPL1_NC_MODE_CNTL, (hbb_hi << 4) |
-				(mal << 3) | (hbb_lo << 1) | mode);
+	kgsl_regwrite(device, A6XX_TPL1_NC_MODE_CNTL, (upper_bit << 4) |
+				(mal << 3) | (lower_bit << 1) | mode);
 
-	kgsl_regwrite(device, A6XX_SP_NC_MODE_CNTL, (hbb_hi << 10) |
+	kgsl_regwrite(device, A6XX_SP_NC_MODE_CNTL, (upper_bit << 10) |
 				(mal << 3) | (uavflagprd_inv << 4) |
-				(hbb_lo << 1) | mode);
+				(lower_bit << 1) | mode);
 
 	kgsl_regwrite(device, A6XX_UCHE_MODE_CNTL, (mal << 23) |
-		(hbb_lo << 21));
+		(lower_bit << 21));
 
 	kgsl_regwrite(device, A6XX_RBBM_INTERFACE_HANG_INT_CNTL,
 				(1 << 30) | a6xx_core->hang_detect_cycles);
@@ -799,7 +600,10 @@ void a6xx_start(struct adreno_device *adreno_dev)
 	if (a6xx_core->disable_tseskip)
 		kgsl_regrmw(device, A6XX_PC_DBG_ECO_CNTL, 0, (1 << 9));
 
-	/* Set the bit in HLSQ Cluster for A702 */
+	/*
+	 * Set the bit HLSQCluster3ContextDis for A702 as HLSQ doesn't
+	 * have context buffer for third context
+	 */
 	if (adreno_is_a702(adreno_dev))
 		kgsl_regwrite(device, A6XX_CP_CHICKEN_DBG, (1 << 24));
 
@@ -812,28 +616,19 @@ void a6xx_start(struct adreno_device *adreno_dev)
 	 * Enable GMU power counter 0 to count GPU busy. This is applicable to
 	 * all a6xx targets
 	 */
-	if (adreno_is_a619_holi(adreno_dev)) {
-		unsigned int val;
+	kgsl_regwrite(device, A6XX_GPU_GMU_AO_GPU_CX_BUSY_MASK, 0xff000000);
+	kgsl_regrmw(device, A6XX_GMU_CX_GMU_POWER_COUNTER_SELECT_0, 0xff, 0x20);
+	kgsl_regwrite(device, A6XX_GMU_CX_GMU_POWER_COUNTER_ENABLE, 0x1);
 
-		adreno_write_gmu_wrapper(adreno_dev,
-			A6XX_GPU_GMU_AO_GPU_CX_BUSY_MASK, 0xff000000);
-		adreno_read_gmu_wrapper(adreno_dev,
-			A6XX_GMU_CX_GMU_POWER_COUNTER_SELECT_0, &val);
-		adreno_write_gmu_wrapper(adreno_dev,
-			A6XX_GMU_CX_GMU_POWER_COUNTER_SELECT_0,
-			(val & 0xff) | 0x20);
-		adreno_write_gmu_wrapper(adreno_dev,
-			A6XX_GMU_CX_GMU_POWER_COUNTER_ENABLE, 0x1);
-
-	} else {
-		kgsl_regwrite(device, A6XX_GPU_GMU_AO_GPU_CX_BUSY_MASK,
-			0xff000000);
-		kgsl_regrmw(device, A6XX_GMU_CX_GMU_POWER_COUNTER_SELECT_0,
-			0xff, 0x20);
-		kgsl_regwrite(device, A6XX_GMU_CX_GMU_POWER_COUNTER_ENABLE,
-			0x1);
-	}
 	a6xx_protect_init(adreno_dev);
+
+	if (!patch_reglist && (adreno_dev->pwrup_reglist.gpuaddr != 0)) {
+		a6xx_patch_pwrup_reglist(adreno_dev);
+		patch_reglist = true;
+	}
+
+	a6xx_preemption_start(adreno_dev);
+
 	/*
 	 * We start LM here because we want all the following to be up
 	 * 1. GX HS
@@ -841,111 +636,32 @@ void a6xx_start(struct adreno_device *adreno_dev)
 	 * 3. HFI
 	 * At this point, we are guaranteed all.
 	 */
-
-	/* Configure LLCC */
-	a6xx_llc_configure_gpu_scid(adreno_dev);
-	a6xx_llc_configure_gpuhtw_scid(adreno_dev);
-
-	a6xx_llc_enable_overrides(adreno_dev);
-
-	if (adreno_is_a660(adreno_dev)) {
-		kgsl_regwrite(device, A6XX_CP_CHICKEN_DBG, 0x1);
-		kgsl_regwrite(device, A6XX_RBBM_GBIF_CLIENT_QOS_CNTL, 0x0);
-
-		/*
-		 * Set dualQ + disable afull for A660, A642 GPU but
-		 * not for A642L and A643
-		 */
-		if (!adreno_is_a642l(adreno_dev) ||
-			!adreno_is_a643(adreno_dev))
-			kgsl_regwrite(device, A6XX_UCHE_CMDQ_CONFIG, 0x66906);
-	}
-
-	if (ADRENO_FEATURE(adreno_dev, ADRENO_APRIV))
-		kgsl_regwrite(device, A6XX_CP_APRIV_CNTL, A6XX_APRIV_DEFAULT);
-
-	a6xx_set_secvid(device);
-
-	/*
-	 * Enable hardware clock gating here to prevent any register access
-	 * issue due to internal clock gating.
-	 */
-	a6xx_hwcg_set(adreno_dev, true);
-
-	/*
-	 * All registers must be written before this point so that we don't
-	 * miss any register programming when we patch the power up register
-	 * list.
-	 */
-	if (!patch_reglist && (adreno_dev->pwrup_reglist->gpuaddr != 0)) {
-		a6xx_patch_pwrup_reglist(adreno_dev);
-		patch_reglist = true;
-	}
-
-	/*
-	 * During adreno_stop, GBIF halt is asserted to ensure
-	 * no further transaction can go through GPU before GPU
-	 * headswitch is turned off.
-	 *
-	 * This halt is deasserted once headswitch goes off but
-	 * incase headswitch doesn't goes off clear GBIF halt
-	 * here to ensure GPU wake-up doesn't fail because of
-	 * halted GPU transactions.
-	 */
-	a6xx_deassert_gbif_halt(adreno_dev);
-
+	gmu_core_dev_enable_lm(device);
 }
 
-/* Offsets into the MX/CX mapped register regions */
-#define RDPM_MX_OFFSET 0xf00
-#define RDPM_CX_OFFSET 0xf18
-
-void a6xx_rdpm_mx_freq_update(struct a6xx_gmu_device *gmu,
-		u32 freq)
+/*
+ * a6xx_zap_load() - Load zap shader
+ * @adreno_dev: Pointer to adreno device
+ */
+static int a6xx_zap_load(struct adreno_device *adreno_dev)
 {
-	if (gmu->rdpm_mx_virt) {
-		writel_relaxed(freq/1000,
-			(gmu->rdpm_mx_virt + RDPM_MX_OFFSET));
+	const struct adreno_a6xx_core *a6xx_core = to_a6xx_core(adreno_dev);
+	void *zap;
+	int ret = 0;
 
-		/*
-		 * ensure previous writes post before this one,
-		 * i.e. act like normal writel()
-		 */
-		wmb();
+	/* Load the zap shader firmware through PIL if its available */
+	if (a6xx_core->zap_name && !adreno_dev->zap_loaded) {
+		zap = subsystem_get(a6xx_core->zap_name);
+
+		/* Return error if the zap shader cannot be loaded */
+		if (IS_ERR_OR_NULL(zap)) {
+			ret = (zap == NULL) ? -ENODEV : PTR_ERR(zap);
+			zap = NULL;
+		} else
+			adreno_dev->zap_loaded = 1;
 	}
-}
 
-void a6xx_rdpm_cx_freq_update(struct a6xx_gmu_device *gmu,
-		u32 freq)
-{
-	if (gmu->rdpm_cx_virt) {
-		writel_relaxed(freq/1000,
-			(gmu->rdpm_cx_virt + RDPM_CX_OFFSET));
-
-		/*
-		 * ensure previous writes post before this one,
-		 * i.e. act like normal writel()
-		 */
-		wmb();
-	}
-}
-
-void a6xx_unhalt_sqe(struct adreno_device *adreno_dev)
-{
-	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-	struct adreno_firmware *fw = ADRENO_FW(adreno_dev, ADRENO_FW_SQE);
-	uint64_t gpuaddr;
-
-	gpuaddr = fw->memdesc->gpuaddr;
-
-	/* Program the ucode base for CP */
-	kgsl_regwrite(device, A6XX_CP_SQE_INSTR_BASE_LO,
-				lower_32_bits(gpuaddr));
-	kgsl_regwrite(device, A6XX_CP_SQE_INSTR_BASE_HI,
-				upper_32_bits(gpuaddr));
-
-	/* Clear the SQE_HALT to start the CP engine */
-	kgsl_regwrite(device, A6XX_CP_SQE_CNTL, 1);
+	return ret;
 }
 
 
@@ -992,83 +708,44 @@ void a6xx_unhalt_sqe(struct adreno_device *adreno_dev)
 		CP_INIT_OPERATION_MODE_MASK | \
 		CP_INIT_REGISTER_INIT_LIST_WITH_SPINLOCK)
 
-static int a6xx_get_cp_init_cmds(struct adreno_device *adreno_dev)
+static void _set_ordinals(struct adreno_device *adreno_dev,
+		unsigned int *cmds, unsigned int count)
 {
-	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-	u32 *cmds, i = 0;
-
-	if (adreno_dev->cp_init_cmds)
-		return 0;
-
-	adreno_dev->cp_init_cmds = devm_kzalloc(&device->pdev->dev,
-			A6XX_CP_INIT_DWORDS << 2, GFP_KERNEL);
-	if (!adreno_dev->cp_init_cmds)
-		return -ENOMEM;
-
-	cmds = (u32 *)adreno_dev->cp_init_cmds;
-
-	cmds[i++] = cp_type7_packet(CP_ME_INIT, A6XX_CP_INIT_DWORDS - 1);
+	unsigned int *start = cmds;
 
 	/* Enabled ordinal mask */
-	cmds[i++] = CP_INIT_MASK;
+	*cmds++ = CP_INIT_MASK;
 
 	if (CP_INIT_MASK & CP_INIT_MAX_CONTEXT)
-		cmds[i++] = 0x00000003;
+		*cmds++ = 0x00000003;
 
 	if (CP_INIT_MASK & CP_INIT_ERROR_DETECTION_CONTROL)
-		cmds[i++] = 0x20000000;
+		*cmds++ = 0x20000000;
 
 	if (CP_INIT_MASK & CP_INIT_HEADER_DUMP) {
 		/* Header dump address */
-		cmds[i++] = 0x00000000;
+		*cmds++ = 0x00000000;
 		/* Header dump enable and dump size */
-		cmds[i++] = 0x00000000;
+		*cmds++ = 0x00000000;
 	}
 
 	if (CP_INIT_MASK & CP_INIT_UCODE_WORKAROUND_MASK)
-		cmds[i++] = 0x00000000;
+		*cmds++ = 0x00000000;
 
 	if (CP_INIT_MASK & CP_INIT_OPERATION_MODE_MASK)
-		cmds[i++] = 0x00000002;
+		*cmds++ = 0x00000002;
 
 	if (CP_INIT_MASK & CP_INIT_REGISTER_INIT_LIST_WITH_SPINLOCK) {
-		uint64_t gpuaddr = adreno_dev->pwrup_reglist->gpuaddr;
+		uint64_t gpuaddr = adreno_dev->pwrup_reglist.gpuaddr;
 
-		cmds[i++] = lower_32_bits(gpuaddr);
-		cmds[i++] = upper_32_bits(gpuaddr);
-		cmds[i++] =  0;
+		*cmds++ = lower_32_bits(gpuaddr);
+		*cmds++ = upper_32_bits(gpuaddr);
+		*cmds++ =  0;
 	}
 
-	return 0;
-}
-
-void a6xx_spin_idle_debug(struct adreno_device *adreno_dev,
-				const char *str)
-{
-	struct kgsl_device *device = &adreno_dev->dev;
-	unsigned int rptr, wptr;
-	unsigned int status, status3, intstatus;
-	unsigned int hwfault;
-
-	dev_err(device->dev, str);
-
-	kgsl_regread(device, A6XX_CP_RB_RPTR, &rptr);
-	kgsl_regread(device, A6XX_CP_RB_WPTR, &wptr);
-
-	kgsl_regread(device, A6XX_RBBM_STATUS, &status);
-	kgsl_regread(device, A6XX_RBBM_STATUS3, &status3);
-	kgsl_regread(device, A6XX_RBBM_INT_0_STATUS, &intstatus);
-	kgsl_regread(device, A6XX_CP_HW_FAULT, &hwfault);
-
-
-	dev_err(device->dev,
-		"rb=%d pos=%X/%X rbbm_status=%8.8X/%8.8X int_0_status=%8.8X\n",
-		adreno_dev->cur_rb->id, rptr, wptr, status, status3, intstatus);
-
-	dev_err(device->dev, " hwfault=%8.8X\n", hwfault);
-
-	kgsl_device_snapshot(device, NULL, false);
-
+	/* Pad rest of the cmds with 0's */
+	while ((unsigned int)(cmds - start) < count)
+		*cmds++ = 0x0;
 }
 
 /*
@@ -1089,15 +766,18 @@ static int a6xx_send_cp_init(struct adreno_device *adreno_dev,
 	if (IS_ERR(cmds))
 		return PTR_ERR(cmds);
 
-	memcpy(cmds, adreno_dev->cp_init_cmds, 12 << 2);
+	*cmds++ = cp_type7_packet(CP_ME_INIT, 11);
+
+	_set_ordinals(adreno_dev, cmds, 11);
 
 	ret = adreno_ringbuffer_submit_spin(rb, NULL, 2000);
 	if (ret) {
-		a6xx_spin_idle_debug(adreno_dev,
+		adreno_spin_idle_debug(adreno_dev,
 				"CP initialization failed to idle\n");
 
-		kgsl_sharedmem_writel(device->scratch,
-			SCRATCH_RPTR_OFFSET(rb->id), 0);
+		if (!adreno_is_a3xx(adreno_dev))
+			kgsl_sharedmem_writel(device, &device->scratch,
+					SCRATCH_RPTR_OFFSET(rb->id), 0);
 		rb->wptr = 0;
 		rb->_wptr = 0;
 	}
@@ -1122,11 +802,11 @@ static int _preemption_init(struct adreno_device *adreno_dev,
 	*cmds++ = cp_type7_packet(CP_SET_PSEUDO_REGISTER, 6);
 	*cmds++ = 1;
 	cmds += cp_gpuaddr(adreno_dev, cmds,
-			rb->preemption_desc->gpuaddr);
+			rb->preemption_desc.gpuaddr);
 
 	*cmds++ = 2;
 	cmds += cp_gpuaddr(adreno_dev, cmds,
-		rb->secure_preemption_desc->gpuaddr);
+			rb->secure_preemption_desc.gpuaddr);
 
 	/* Turn CP protection back ON */
 	if (!ADRENO_FEATURE(adreno_dev, ADRENO_APRIV))
@@ -1165,88 +845,113 @@ static int a6xx_post_start(struct adreno_device *adreno_dev)
 
 	ret = adreno_ringbuffer_submit_spin_nosync(rb, NULL, 2000);
 	if (ret)
-		a6xx_spin_idle_debug(adreno_dev,
+		adreno_spin_idle_debug(adreno_dev,
 			"hw preemption initialization failed to idle\n");
 
 	return ret;
 }
 
-int a6xx_rb_start(struct adreno_device *adreno_dev)
+/*
+ * Some targets support marking certain transactions as always privileged which
+ * allows us to mark more memory as privileged without having to explicitly set
+ * the APRIV bit.  For those targets, choose the following transactions to be
+ * privileged by default:
+ * CDWRITE     [6:6] - Crashdumper writes
+ * CDREAD      [5:5] - Crashdumper reads
+ * RBRPWB      [3:3] - RPTR shadow writes
+ * RBPRIVLEVEL [2:2] - Memory accesses from PM4 packets in the ringbuffer
+ * RBFETCH     [1:1] - Ringbuffer reads
+ */
+#define A6XX_APRIV_DEFAULT \
+	((1 << 6) | (1 << 5) | (1 << 3) | (1 << 2) | (1 << 1))
+
+/*
+ * a6xx_rb_start() - Start the ringbuffer
+ * @adreno_dev: Pointer to adreno device
+ */
+static int a6xx_rb_start(struct adreno_device *adreno_dev)
 {
-	const struct adreno_a6xx_core *a6xx_core = to_a6xx_core(adreno_dev);
-	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-	u32 cp_rb_cntl = A6XX_CP_RB_CNTL_DEFAULT |
-		(ADRENO_FEATURE(adreno_dev, ADRENO_APRIV) ? 0 : (1 << 27));
-	struct adreno_ringbuffer *rb;
+	struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
+	struct adreno_ringbuffer *rb = ADRENO_CURRENT_RINGBUFFER(adreno_dev);
+	struct kgsl_device *device = &adreno_dev->dev;
+	struct adreno_firmware *fw = ADRENO_FW(adreno_dev, ADRENO_FW_SQE);
 	uint64_t addr;
-	int ret, i;
-	unsigned int *cmds;
+	int ret;
 
-	/* Clear all the ringbuffers */
-	FOR_EACH_RINGBUFFER(adreno_dev, rb, i) {
-		memset(rb->buffer_desc->hostptr, 0xaa, KGSL_RB_SIZE);
-		kgsl_sharedmem_writel(device->scratch,
-			SCRATCH_RPTR_OFFSET(rb->id), 0);
-
-		rb->wptr = 0;
-		rb->_wptr = 0;
-		rb->wptr_preempt_end = ~0;
-	}
-
-	a6xx_preemption_start(adreno_dev);
-
-	/* Set up the current ringbuffer */
-	rb = ADRENO_CURRENT_RINGBUFFER(adreno_dev);
 	addr = SCRATCH_RPTR_GPU_ADDR(device, rb->id);
 
-	kgsl_regwrite(device, A6XX_CP_RB_RPTR_ADDR_LO, lower_32_bits(addr));
-	kgsl_regwrite(device, A6XX_CP_RB_RPTR_ADDR_HI, upper_32_bits(addr));
+	adreno_writereg64(adreno_dev, ADRENO_REG_CP_RB_RPTR_ADDR_LO,
+				ADRENO_REG_CP_RB_RPTR_ADDR_HI, addr);
 
 	/*
 	 * The size of the ringbuffer in the hardware is the log2
 	 * representation of the size in quadwords (sizedwords / 2).
 	 */
-	kgsl_regwrite(device, A6XX_CP_RB_CNTL, cp_rb_cntl);
+	adreno_writereg(adreno_dev, ADRENO_REG_CP_RB_CNTL,
+					gpudev->cp_rb_cntl);
 
-	kgsl_regwrite(device, A6XX_CP_RB_BASE,
-		lower_32_bits(rb->buffer_desc->gpuaddr));
+	adreno_writereg64(adreno_dev, ADRENO_REG_CP_RB_BASE,
+			ADRENO_REG_CP_RB_BASE_HI, rb->buffer_desc.gpuaddr);
 
-	kgsl_regwrite(device, A6XX_CP_RB_BASE_HI,
-		upper_32_bits(rb->buffer_desc->gpuaddr));
+	if (ADRENO_FEATURE(adreno_dev, ADRENO_APRIV))
+		kgsl_regwrite(device, A6XX_CP_APRIV_CNTL, A6XX_APRIV_DEFAULT);
 
-	a6xx_unhalt_sqe(adreno_dev);
+	/* Program the ucode base for CP */
+	kgsl_regwrite(device, A6XX_CP_SQE_INSTR_BASE_LO,
+			lower_32_bits(fw->memdesc.gpuaddr));
+
+	kgsl_regwrite(device, A6XX_CP_SQE_INSTR_BASE_HI,
+			upper_32_bits(fw->memdesc.gpuaddr));
+
+	/* Clear the SQE_HALT to start the CP engine */
+	kgsl_regwrite(device, A6XX_CP_SQE_CNTL, 1);
 
 	ret = a6xx_send_cp_init(adreno_dev, rb);
 	if (ret)
 		return ret;
 
-	ret = adreno_zap_shader_load(adreno_dev, a6xx_core->zap_name);
+	ret = a6xx_zap_load(adreno_dev);
 	if (ret)
 		return ret;
 
-	/*
-	 * Take the GPU out of secure mode. Try the zap shader if it is loaded,
-	 * otherwise just try to write directly to the secure control register
-	 */
-	if (!adreno_dev->zap_loaded)
-		kgsl_regwrite(device, A6XX_RBBM_SECVID_TRUST_CNTL, 0);
-	else {
-		cmds = adreno_ringbuffer_allocspace(rb, 2);
-		if (IS_ERR(cmds))
-			return PTR_ERR(cmds);
-
-		*cmds++ = cp_packet(adreno_dev, CP_SET_SECURE_MODE, 1);
-		*cmds++ = 0;
-
-		ret = adreno_ringbuffer_submit_spin(rb, NULL, 2000);
-		if (ret) {
-			a6xx_spin_idle_debug(adreno_dev,
-				"Switch to unsecure failed to idle\n");
-			return ret;
-		}
-	}
+	/* GPU comes up in secured mode, make it unsecured by default */
+	ret = adreno_set_unsecured_mode(adreno_dev, rb);
+	if (ret)
+		return ret;
 
 	return a6xx_post_start(adreno_dev);
+}
+
+/*
+ * a6xx_sptprac_enable() - Power on SPTPRAC
+ * @adreno_dev: Pointer to Adreno device
+ */
+static int a6xx_sptprac_enable(struct adreno_device *adreno_dev)
+{
+	return a6xx_gmu_sptprac_enable(adreno_dev);
+}
+
+/*
+ * a6xx_sptprac_disable() - Power off SPTPRAC
+ * @adreno_dev: Pointer to Adreno device
+ */
+static void a6xx_sptprac_disable(struct adreno_device *adreno_dev)
+{
+	a6xx_gmu_sptprac_disable(adreno_dev);
+}
+
+/*
+ * a6xx_sptprac_is_on() - Check if SPTP is on using pwr status register
+ * @adreno_dev - Pointer to adreno_device
+ * This check should only be performed if the keepalive bit is set or it
+ * can be guaranteed that the power state of the GPU will remain unchanged
+ */
+bool a6xx_sptprac_is_on(struct adreno_device *adreno_dev)
+{
+	if (!adreno_has_sptprac_gdsc(adreno_dev))
+		return true;
+
+	return a6xx_gmu_sptprac_is_on(adreno_dev);
 }
 
 unsigned int a6xx_set_marker(
@@ -1281,59 +986,104 @@ unsigned int a6xx_set_marker(
 	return 2;
 }
 
+static int _load_firmware(struct kgsl_device *device, const char *fwfile,
+			  struct adreno_firmware *firmware)
+{
+	const struct firmware *fw = NULL;
+	int ret;
+
+	ret = request_firmware(&fw, fwfile, device->dev);
+
+	if (ret) {
+		dev_err(device->dev, "request_firmware(%s) failed: %d\n",
+				fwfile, ret);
+		return ret;
+	}
+
+	ret = kgsl_allocate_global(device, &firmware->memdesc, fw->size - 4,
+				KGSL_MEMFLAGS_GPUREADONLY, KGSL_MEMDESC_UCODE,
+				"ucode");
+
+	if (!ret) {
+		memcpy(firmware->memdesc.hostptr, &fw->data[4], fw->size - 4);
+		firmware->size = (fw->size - 4) / sizeof(uint32_t);
+		firmware->version = adreno_get_ucode_version((u32 *)fw->data);
+	}
+
+	release_firmware(fw);
+	return ret;
+}
+
 /*
  * a6xx_gpu_keepalive() - GMU reg write to request GPU stays on
  * @adreno_dev: Pointer to the adreno device that has the GMU
  * @state: State to set: true is ON, false is OFF
  */
-static void a6xx_gpu_keepalive(struct adreno_device *adreno_dev,
+static inline void a6xx_gpu_keepalive(struct adreno_device *adreno_dev,
 		bool state)
 {
-	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-
-	if (!gmu_core_isenabled(device))
+	if (!gmu_core_isenabled(KGSL_DEVICE(adreno_dev)))
 		return;
 
-	gmu_core_regwrite(device, A6XX_GMU_GMU_PWR_COL_KEEPALIVE, state);
+	adreno_write_gmureg(adreno_dev,
+			ADRENO_REG_GMU_PWR_COL_KEEPALIVE, state);
 }
 
-static bool a619_holi_hw_isidle(struct adreno_device *adreno_dev)
+/* Bitmask for GPU idle status check */
+#define GPUBUSYIGNAHB		BIT(23)
+static bool a6xx_hw_isidle(struct adreno_device *adreno_dev)
 {
-	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	unsigned int reg;
 
-	kgsl_regread(device, A6XX_RBBM_STATUS, &reg);
-	if (reg & 0xfffffffe)
+	gmu_core_regread(KGSL_DEVICE(adreno_dev),
+		A6XX_GPU_GMU_AO_GPU_CX_BUSY_STATUS, &reg);
+	if (reg & GPUBUSYIGNAHB)
 		return false;
-
-	return adreno_irq_pending(adreno_dev) ? false : true;
+	return true;
 }
 
-bool a6xx_hw_isidle(struct adreno_device *adreno_dev)
+/*
+ * a6xx_microcode_read() - Read microcode
+ * @adreno_dev: Pointer to adreno device
+ */
+static int a6xx_microcode_read(struct adreno_device *adreno_dev)
 {
+	int ret;
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-	unsigned int reg;
-
-	/* Non GMU devices monitor the RBBM status */
-	if (!gmu_core_isenabled(device)) {
-		kgsl_regread(device, A6XX_RBBM_STATUS, &reg);
-		if (reg & 0xfffffffe)
-			return false;
-
-		return adreno_irq_pending(adreno_dev) ? false : true;
-	}
-
-	gmu_core_regread(device, A6XX_GPU_GMU_AO_GPU_CX_BUSY_STATUS, &reg);
-	/* Bit 23 is GPUBUSYIGNAHB */
-	return ((reg & BIT(23)) || adreno_irq_pending(adreno_dev)) ? false : true;
-}
-
-int a6xx_microcode_read(struct adreno_device *adreno_dev)
-{
 	struct adreno_firmware *sqe_fw = ADRENO_FW(adreno_dev, ADRENO_FW_SQE);
 	const struct adreno_a6xx_core *a6xx_core = to_a6xx_core(adreno_dev);
 
-	return adreno_get_firmware(adreno_dev, a6xx_core->sqefw_name, sqe_fw);
+	if (sqe_fw->memdesc.hostptr == NULL) {
+		ret = _load_firmware(device, a6xx_core->sqefw_name, sqe_fw);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+static int a6xx_soft_reset(struct adreno_device *adreno_dev)
+{
+	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+	unsigned int reg;
+
+	if (gmu_core_isenabled(device))
+		return 0;
+
+	adreno_writereg(adreno_dev, ADRENO_REG_RBBM_SW_RESET_CMD, 1);
+	/*
+	 * Do a dummy read to get a brief read cycle delay for the
+	 * reset to take effect
+	 */
+	adreno_readreg(adreno_dev, ADRENO_REG_RBBM_SW_RESET_CMD, &reg);
+	adreno_writereg(adreno_dev, ADRENO_REG_RBBM_SW_RESET_CMD, 0);
+
+	/* Clear GBIF client halt and CX arbiter halt */
+	adreno_deassert_gbif_halt(adreno_dev);
+
+	a6xx_sptprac_enable(adreno_dev);
+
+	return 0;
 }
 
 static int64_t a6xx_read_throttling_counters(struct adreno_device *adreno_dev)
@@ -1343,7 +1093,8 @@ static int64_t a6xx_read_throttling_counters(struct adreno_device *adreno_dev)
 	u32 a, b, c;
 	struct adreno_busy_data *busy = &adreno_dev->busy_data;
 
-	if (!adreno_dev->lm_enabled)
+	if (!ADRENO_FEATURE(adreno_dev, ADRENO_LM) ||
+			!test_bit(ADRENO_LM_CTRL, &adreno_dev->pwrctrl_flag))
 		return 0;
 
 	/* The counters are selected in a6xx_gmu_enable_lm() */
@@ -1383,96 +1134,31 @@ static int64_t a6xx_read_throttling_counters(struct adreno_device *adreno_dev)
 
 	return adj;
 }
-#define GPU_CPR_FSM_CTL_OFFSET	 0x4
-void a6xx_gx_cpr_toggle(struct kgsl_device *device)
-{
-	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
-	const struct adreno_a6xx_core *a6xx_core = to_a6xx_core(adreno_dev);
-	static void __iomem *gx_cpr_virt;
-	struct resource *res;
-	u32 val = 0;
-
-	if (!a6xx_core->gx_cpr_toggle)
-		return;
-
-	if (!gx_cpr_virt) {
-		res = platform_get_resource_byname(device->pdev, IORESOURCE_MEM,
-				"gx_cpr");
-		if (res == NULL)
-			return;
-
-		gx_cpr_virt = devm_ioremap_resource(&device->pdev->dev, res);
-		if (!gx_cpr_virt) {
-			dev_err(device->dev, "Failed to map GX CPR\n");
-			return;
-		}
-	}
-
-	/*
-	 * Toggle(disable -> enable) closed loop functionality to recover
-	 * CPR measurements stall happened under certain conditions.
-	 */
-
-	val = readl_relaxed(gx_cpr_virt + GPU_CPR_FSM_CTL_OFFSET);
-	/* Make sure memory is updated before access */
-	rmb();
-
-	writel_relaxed(val & 0xfffffff0, gx_cpr_virt + GPU_CPR_FSM_CTL_OFFSET);
-	/* make sure register write committed */
-	wmb();
-
-	/* Wait for small time before we enable GX CPR */
-	udelay(5);
-
-	writel_relaxed(val | 0x00000001, gx_cpr_virt + GPU_CPR_FSM_CTL_OFFSET);
-	/* make sure register write committed */
-	wmb();
-}
-
-/* This is only defined for non-GMU and non-RGMU targets */
-static int a6xx_clear_pending_transactions(struct adreno_device *adreno_dev)
-{
-	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-	int ret;
-
-	if (adreno_is_a619_holi(adreno_dev)) {
-		kgsl_regwrite(device, A6XX_RBBM_GPR0_CNTL, 0x1e0);
-		ret = adreno_wait_for_halt_ack(device,
-			A6XX_RBBM_VBIF_GX_RESET_STATUS, 0xf0);
-	} else {
-		kgsl_regwrite(device, A6XX_RBBM_GBIF_HALT,
-			A6XX_GBIF_GX_HALT_MASK);
-		ret = adreno_wait_for_halt_ack(device, A6XX_RBBM_GBIF_HALT_ACK,
-			A6XX_GBIF_GX_HALT_MASK);
-	}
-
-	if (ret)
-		return ret;
-
-	return a6xx_halt_gbif(adreno_dev);
-}
 
 /**
  * a6xx_reset() - Helper function to reset the GPU
  * @device: Pointer to the KGSL device structure for the GPU
+ * @fault: Type of fault. Needed to skip soft reset for MMU fault
  *
- * Try to reset the GPU to recover from a fault for targets without
- * a GMU.
+ * Try to reset the GPU to recover from a fault.  First, try to do a low latency
+ * soft reset.  If the soft reset fails for some reason, then bring out the big
+ * guns and toggle the footswitch.
  */
-static int a6xx_reset(struct kgsl_device *device)
+static int a6xx_reset(struct kgsl_device *device, int fault)
 {
 	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
 	int ret;
 	unsigned long flags = device->pwrctrl.ctrl_flags;
 
-	ret = a6xx_clear_pending_transactions(adreno_dev);
-	if (ret)
-		return ret;
+	/* Use the regular reset sequence for No GMU */
+	if (!gmu_core_isenabled(device))
+		return adreno_reset(device, fault);
 
 	/* Clear ctrl_flags to ensure clocks and regulators are turned off */
 	device->pwrctrl.ctrl_flags = 0;
 
-	kgsl_pwrctrl_change_state(device, KGSL_STATE_INIT);
+	/* Transition from ACTIVE to RESET state */
+	kgsl_pwrctrl_change_state(device, KGSL_STATE_RESET);
 
 	/* since device is officially off now clear start bit */
 	clear_bit(ADRENO_DEVICE_STARTED, &adreno_dev->priv);
@@ -1484,9 +1170,6 @@ static int a6xx_reset(struct kgsl_device *device)
 	kgsl_pwrctrl_change_state(device, KGSL_STATE_ACTIVE);
 
 	device->pwrctrl.ctrl_flags = flags;
-
-	/* Toggle GX CPR on demand */
-	 a6xx_gx_cpr_toggle(device);
 
 	/*
 	 * If active_cnt is zero, there is no need to keep the GPU active. So,
@@ -1583,14 +1266,7 @@ static void a6xx_llc_configure_gpu_scid(struct adreno_device *adreno_dev)
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct kgsl_mmu *mmu = &device->mmu;
 
-	if (IS_ERR_OR_NULL(adreno_dev->gpu_llc_slice) ||
-		!adreno_dev->gpu_llc_slice_enable)
-		return;
-
-	if (llcc_slice_activate(adreno_dev->gpu_llc_slice))
-		return;
-
-	gpu_scid = llcc_get_slice_id(adreno_dev->gpu_llc_slice);
+	gpu_scid = adreno_llc_get_scid(adreno_dev->gpu_llc_slice);
 	for (i = 0; i < A6XX_LLC_NUM_GPU_SCIDS; i++)
 		gpu_cntl1_val = (gpu_cntl1_val << A6XX_GPU_LLC_SCID_NUM_BITS)
 			| gpu_scid;
@@ -1602,16 +1278,6 @@ static void a6xx_llc_configure_gpu_scid(struct adreno_device *adreno_dev)
 		adreno_cx_misc_regrmw(adreno_dev,
 				A6XX_GPU_CX_MISC_SYSTEM_CACHE_CNTL_1,
 				A6XX_GPU_LLC_SCID_MASK, gpu_cntl1_val);
-
-	/*
-	 * On A660, the SCID programming for UCHE traffic is done in
-	 * A6XX_GBIF_SCACHE_CNTL0[14:10]
-	 * GFO ENABLE BIT(8) : LLC uses a 64 byte cache line size enabling
-	 * GFO allows it allocate partial cache lines
-	 */
-	if (adreno_is_a660(adreno_dev))
-		kgsl_regrmw(device, A6XX_GBIF_SCACHE_CNTL0, (0x1f << 10) |
-				BIT(8), (gpu_scid << 10) | BIT(8));
 }
 
 /*
@@ -1624,13 +1290,6 @@ static void a6xx_llc_configure_gpuhtw_scid(struct adreno_device *adreno_dev)
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct kgsl_mmu *mmu = &device->mmu;
 
-	if (IS_ERR_OR_NULL(adreno_dev->gpuhtw_llc_slice) ||
-		!adreno_dev->gpuhtw_llc_slice_enable)
-		return;
-
-	if (llcc_slice_activate(adreno_dev->gpuhtw_llc_slice))
-		return;
-
 	/*
 	 * On SMMU-v500, the GPUHTW SCID is configured via a NoC override in
 	 * the XBL image.
@@ -1638,7 +1297,7 @@ static void a6xx_llc_configure_gpuhtw_scid(struct adreno_device *adreno_dev)
 	if (mmu->subtype == KGSL_IOMMU_SMMU_V500)
 		return;
 
-	gpuhtw_scid = llcc_get_slice_id(adreno_dev->gpuhtw_llc_slice);
+	gpuhtw_scid = adreno_llc_get_scid(adreno_dev->gpuhtw_llc_slice);
 
 	adreno_cx_misc_regrmw(adreno_dev,
 			A6XX_GPU_CX_MISC_SYSTEM_CACHE_CNTL_1,
@@ -1682,9 +1341,6 @@ static const char *uche_client[7][3] = {
 	{"SP | VSC | VPC | HLSQ | PC", "TP | VFD", "LRZ"},
 };
 
-static const char *const uche_client_a660[] = { "VFD", "SP", "VSC", "VPC",
-						"HLSQ", "PC", "LRZ", "TP" };
-
 #define SCOOBYDOO 0x5c00bd00
 
 static const char *a6xx_fault_block_uche(struct kgsl_device *device,
@@ -1694,18 +1350,18 @@ static const char *a6xx_fault_block_uche(struct kgsl_device *device,
 	static char str[40];
 
 	/*
-	 * Smmu driver takes a vote on CX gdsc before calling the kgsl
-	 * pagefault handler. If there is contention for device mutex in this
-	 * path and the dispatcher fault handler is holding this lock, trying
-	 * to turn off CX gdsc will fail during the reset. So to avoid blocking
-	 * here, try to lock device mutex and return if it fails.
+	 * Smmu driver takes a vote on CX gdsc before calling the kgsl pagefault
+	 * handler. If there is contention for device mutex in this path and the
+	 * dispatcher fault handler is holding this lock, trying to turn off CX
+	 * gdsc will fail during the reset. So to avoid blocking here, try to
+	 * lock device mutex and return if it fails.
 	 */
 	if (!mutex_trylock(&device->mutex))
-		return "UCHE: unknown";
+		return "UCHE";
 
 	if (!kgsl_state_is_awake(device)) {
 		mutex_unlock(&device->mutex);
-		return "UCHE: unknown";
+		return "UCHE";
 	}
 
 	kgsl_regread(device, A6XX_UCHE_CLIENT_PF, &uche_client_id);
@@ -1713,30 +1369,11 @@ static const char *a6xx_fault_block_uche(struct kgsl_device *device,
 
 	/* Ignore the value if the gpu is in IFPC */
 	if (uche_client_id == SCOOBYDOO)
-		return "UCHE: unknown";
+		return "UCHE";
 
-	if (adreno_is_a660(ADRENO_DEVICE(device))) {
-
-		/* Mask is 7 bits for A660 */
-		uche_client_id &= 0x7F;
-		if (uche_client_id >= ARRAY_SIZE(uche_client_a660) ||
-				(mid == 2))
-			return "UCHE: Unknown";
-
-		if (mid == 1)
-			snprintf(str, sizeof(str), "UCHE: Not %s",
-				uche_client_a660[uche_client_id]);
-		else if (mid == 3)
-			snprintf(str, sizeof(str), "UCHE: %s",
-				uche_client_a660[uche_client_id]);
-	} else {
-		uche_client_id &= A6XX_UCHE_CLIENT_PF_CLIENT_ID_MASK;
-		if (uche_client_id >= ARRAY_SIZE(uche_client))
-			return "UCHE: Unknown";
-
-		snprintf(str, sizeof(str), "UCHE: %s",
+	uche_client_id &= A6XX_UCHE_CLIENT_PF_CLIENT_ID_MASK;
+	snprintf(str, sizeof(str), "UCHE: %s",
 			uche_client[uche_client_id][mid - 1]);
-	}
 
 	return str;
 }
@@ -1789,7 +1426,7 @@ static void a6xx_gpc_err_int_callback(struct adreno_device *adreno_dev, int bit)
 	 * with help of register dump.
 	 */
 
-	dev_crit(device->dev, "RBBM: GPC error\n");
+	dev_crit_ratelimited(device->dev, "RBBM: GPC error\n");
 	adreno_irqctrl(adreno_dev, 0);
 
 	/* Trigger a fault in the dispatcher - this will effect a restart */
@@ -1797,7 +1434,23 @@ static void a6xx_gpc_err_int_callback(struct adreno_device *adreno_dev, int bit)
 	adreno_dispatcher_schedule(device);
 }
 
-static const struct adreno_irq_funcs a6xx_irq_funcs[32] = {
+#define A6XX_INT_MASK \
+	((1 << A6XX_INT_CP_AHB_ERROR) |			\
+	 (1 << A6XX_INT_ATB_ASYNCFIFO_OVERFLOW) |	\
+	 (1 << A6XX_INT_RBBM_GPC_ERROR) |		\
+	 (1 << A6XX_INT_CP_SW) |			\
+	 (1 << A6XX_INT_CP_HW_ERROR) |			\
+	 (1 << A6XX_INT_CP_IB2) |			\
+	 (1 << A6XX_INT_CP_IB1) |			\
+	 (1 << A6XX_INT_CP_RB) |			\
+	 (1 << A6XX_INT_CP_CACHE_FLUSH_TS) |		\
+	 (1 << A6XX_INT_RBBM_ATB_BUS_OVERFLOW) |	\
+	 (1 << A6XX_INT_RBBM_HANG_DETECT) |		\
+	 (1 << A6XX_INT_UCHE_OOB_ACCESS) |		\
+	 (1 << A6XX_INT_UCHE_TRAP_INTR) |		\
+	 (1 << A6XX_INT_TSB_WRITE_ERROR))
+
+static struct adreno_irq_funcs a6xx_irq_funcs[32] = {
 	ADRENO_IRQ_CALLBACK(NULL),              /* 0 - RBBM_GPU_IDLE */
 	ADRENO_IRQ_CALLBACK(a6xx_err_callback), /* 1 - RBBM_AHB_ERROR */
 	ADRENO_IRQ_CALLBACK(NULL), /* 2 - UNUSED */
@@ -1834,88 +1487,11 @@ static const struct adreno_irq_funcs a6xx_irq_funcs[32] = {
 	ADRENO_IRQ_CALLBACK(NULL), /* 31 - ISDB_UNDER_DEBUG */
 };
 
-/*
- * If the AHB fence is not in ALLOW mode when we receive an RBBM
- * interrupt, something went wrong. This means that we cannot proceed
- * since the IRQ status and clear registers are not accessible.
- * This is usually harmless because the GMU will abort power collapse
- * and change the fence back to ALLOW. Poll so that this can happen.
- */
-static int a6xx_irq_poll_fence(struct adreno_device *adreno_dev)
-{
-	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-	u32 status, fence, fence_retries = 0;
-	u64 a, b, c;
+static struct adreno_irq a6xx_irq = {
+	.funcs = a6xx_irq_funcs,
+	.mask = A6XX_INT_MASK,
+};
 
-	if (!gmu_core_isenabled(device))
-		return 0;
-
-	a = a6xx_read_alwayson(adreno_dev);
-
-	kgsl_regread(device, A6XX_GMU_AO_AHB_FENCE_CTRL, &fence);
-
-	while (fence != 0) {
-		b = a6xx_read_alwayson(adreno_dev);
-
-		/* Wait for small time before trying again */
-		udelay(1);
-		kgsl_regread(device, A6XX_GMU_AO_AHB_FENCE_CTRL, &fence);
-
-		if (fence_retries == 100 && fence != 0) {
-			c = a6xx_read_alwayson(adreno_dev);
-
-			kgsl_regread(device, A6XX_GMU_RBBM_INT_UNMASKED_STATUS,
-				&status);
-
-			dev_crit_ratelimited(device->dev,
-				"status=0x%x Unmasked status=0x%x Mask=0x%x timestamps: %llx %llx %llx\n",
-					status & adreno_dev->irq_mask, status,
-					adreno_dev->irq_mask, a, b, c);
-				return -ETIMEDOUT;
-		}
-
-		fence_retries++;
-	}
-
-	return 0;
-}
-
-static irqreturn_t a6xx_irq_handler(struct adreno_device *adreno_dev)
-{
-	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-	irqreturn_t ret = IRQ_NONE;
-	u32 status;
-
-	/*
-	 * On A6xx, the GPU can power down once the INT_0_STATUS is read
-	 * below. But there still might be some register reads required
-	 * so force the GMU/GPU into KEEPALIVE mode until done with the ISR.
-	 */
-	a6xx_gpu_keepalive(adreno_dev, true);
-
-	if (a6xx_irq_poll_fence(adreno_dev)) {
-		adreno_set_gpu_fault(adreno_dev, ADRENO_GMU_FAULT);
-		adreno_dispatcher_schedule(device);
-		goto done;
-	}
-
-	kgsl_regread(device, A6XX_RBBM_INT_0_STATUS, &status);
-
-	kgsl_regwrite(device, A6XX_RBBM_INT_CLEAR_CMD, status);
-
-	ret = adreno_irq_callbacks(adreno_dev, a6xx_irq_funcs, status);
-
-	trace_kgsl_a5xx_irq_status(adreno_dev, status);
-
-done:
-	/* If hard fault, then let snapshot turn off the keepalive */
-	if (!(adreno_gpu_fault(adreno_dev) & ADRENO_HARD_FAULT))
-		a6xx_gpu_keepalive(adreno_dev, false);
-
-	return ret;
-}
-
-#ifdef CONFIG_QCOM_KGSL_CORESIGHT
 static struct adreno_coresight_register a6xx_coresight_regs[] = {
 	{ A6XX_DBGC_CFG_DBGBUS_SEL_A },
 	{ A6XX_DBGC_CFG_DBGBUS_SEL_B },
@@ -2329,24 +1905,516 @@ static struct adreno_coresight a6xx_coresight_cx = {
 	.count = ARRAY_SIZE(a6xx_coresight_regs_cx),
 	.groups = a6xx_coresight_groups_cx,
 };
-#endif
 
-int a6xx_probe_common(struct platform_device *pdev,
-	struct	adreno_device *adreno_dev, u32 chipid,
-	const struct adreno_gpu_core *gpucore)
+static struct adreno_perfcount_register a6xx_perfcounters_cp[] = {
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_CP_0_LO,
+		A6XX_RBBM_PERFCTR_CP_0_HI, 0, A6XX_CP_PERFCTR_CP_SEL_0 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_CP_1_LO,
+		A6XX_RBBM_PERFCTR_CP_1_HI, 1, A6XX_CP_PERFCTR_CP_SEL_1 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_CP_2_LO,
+		A6XX_RBBM_PERFCTR_CP_2_HI, 2, A6XX_CP_PERFCTR_CP_SEL_2 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_CP_3_LO,
+		A6XX_RBBM_PERFCTR_CP_3_HI, 3, A6XX_CP_PERFCTR_CP_SEL_3 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_CP_4_LO,
+		A6XX_RBBM_PERFCTR_CP_4_HI, 4, A6XX_CP_PERFCTR_CP_SEL_4 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_CP_5_LO,
+		A6XX_RBBM_PERFCTR_CP_5_HI, 5, A6XX_CP_PERFCTR_CP_SEL_5 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_CP_6_LO,
+		A6XX_RBBM_PERFCTR_CP_6_HI, 6, A6XX_CP_PERFCTR_CP_SEL_6 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_CP_7_LO,
+		A6XX_RBBM_PERFCTR_CP_7_HI, 7, A6XX_CP_PERFCTR_CP_SEL_7 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_CP_8_LO,
+		A6XX_RBBM_PERFCTR_CP_8_HI, 8, A6XX_CP_PERFCTR_CP_SEL_8 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_CP_9_LO,
+		A6XX_RBBM_PERFCTR_CP_9_HI, 9, A6XX_CP_PERFCTR_CP_SEL_9 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_CP_10_LO,
+		A6XX_RBBM_PERFCTR_CP_10_HI, 10, A6XX_CP_PERFCTR_CP_SEL_10 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_CP_11_LO,
+		A6XX_RBBM_PERFCTR_CP_11_HI, 11, A6XX_CP_PERFCTR_CP_SEL_11 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_CP_12_LO,
+		A6XX_RBBM_PERFCTR_CP_12_HI, 12, A6XX_CP_PERFCTR_CP_SEL_12 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_CP_13_LO,
+		A6XX_RBBM_PERFCTR_CP_13_HI, 13, A6XX_CP_PERFCTR_CP_SEL_13 },
+};
+
+static struct adreno_perfcount_register a6xx_perfcounters_rbbm[] = {
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_RBBM_0_LO,
+		A6XX_RBBM_PERFCTR_RBBM_0_HI, 14, A6XX_RBBM_PERFCTR_RBBM_SEL_0 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_RBBM_1_LO,
+		A6XX_RBBM_PERFCTR_RBBM_1_HI, 15, A6XX_RBBM_PERFCTR_RBBM_SEL_1 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_RBBM_2_LO,
+		A6XX_RBBM_PERFCTR_RBBM_2_HI, 16, A6XX_RBBM_PERFCTR_RBBM_SEL_2 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_RBBM_3_LO,
+		A6XX_RBBM_PERFCTR_RBBM_3_HI, 17, A6XX_RBBM_PERFCTR_RBBM_SEL_3 },
+};
+
+static struct adreno_perfcount_register a6xx_perfcounters_pc[] = {
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_PC_0_LO,
+		A6XX_RBBM_PERFCTR_PC_0_HI, 18, A6XX_PC_PERFCTR_PC_SEL_0 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_PC_1_LO,
+		A6XX_RBBM_PERFCTR_PC_1_HI, 19, A6XX_PC_PERFCTR_PC_SEL_1 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_PC_2_LO,
+		A6XX_RBBM_PERFCTR_PC_2_HI, 20, A6XX_PC_PERFCTR_PC_SEL_2 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_PC_3_LO,
+		A6XX_RBBM_PERFCTR_PC_3_HI, 21, A6XX_PC_PERFCTR_PC_SEL_3 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_PC_4_LO,
+		A6XX_RBBM_PERFCTR_PC_4_HI, 22, A6XX_PC_PERFCTR_PC_SEL_4 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_PC_5_LO,
+		A6XX_RBBM_PERFCTR_PC_5_HI, 23, A6XX_PC_PERFCTR_PC_SEL_5 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_PC_6_LO,
+		A6XX_RBBM_PERFCTR_PC_6_HI, 24, A6XX_PC_PERFCTR_PC_SEL_6 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_PC_7_LO,
+		A6XX_RBBM_PERFCTR_PC_7_HI, 25, A6XX_PC_PERFCTR_PC_SEL_7 },
+};
+
+static struct adreno_perfcount_register a6xx_perfcounters_vfd[] = {
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_VFD_0_LO,
+		A6XX_RBBM_PERFCTR_VFD_0_HI, 26, A6XX_VFD_PERFCTR_VFD_SEL_0 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_VFD_1_LO,
+		A6XX_RBBM_PERFCTR_VFD_1_HI, 27, A6XX_VFD_PERFCTR_VFD_SEL_1 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_VFD_2_LO,
+		A6XX_RBBM_PERFCTR_VFD_2_HI, 28, A6XX_VFD_PERFCTR_VFD_SEL_2 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_VFD_3_LO,
+		A6XX_RBBM_PERFCTR_VFD_3_HI, 29, A6XX_VFD_PERFCTR_VFD_SEL_3 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_VFD_4_LO,
+		A6XX_RBBM_PERFCTR_VFD_4_HI, 30, A6XX_VFD_PERFCTR_VFD_SEL_4 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_VFD_5_LO,
+		A6XX_RBBM_PERFCTR_VFD_5_HI, 31, A6XX_VFD_PERFCTR_VFD_SEL_5 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_VFD_6_LO,
+		A6XX_RBBM_PERFCTR_VFD_6_HI, 32, A6XX_VFD_PERFCTR_VFD_SEL_6 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_VFD_7_LO,
+		A6XX_RBBM_PERFCTR_VFD_7_HI, 33, A6XX_VFD_PERFCTR_VFD_SEL_7 },
+};
+
+static struct adreno_perfcount_register a6xx_perfcounters_hlsq[] = {
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_HLSQ_0_LO,
+		A6XX_RBBM_PERFCTR_HLSQ_0_HI, 34, A6XX_HLSQ_PERFCTR_HLSQ_SEL_0 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_HLSQ_1_LO,
+		A6XX_RBBM_PERFCTR_HLSQ_1_HI, 35, A6XX_HLSQ_PERFCTR_HLSQ_SEL_1 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_HLSQ_2_LO,
+		A6XX_RBBM_PERFCTR_HLSQ_2_HI, 36, A6XX_HLSQ_PERFCTR_HLSQ_SEL_2 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_HLSQ_3_LO,
+		A6XX_RBBM_PERFCTR_HLSQ_3_HI, 37, A6XX_HLSQ_PERFCTR_HLSQ_SEL_3 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_HLSQ_4_LO,
+		A6XX_RBBM_PERFCTR_HLSQ_4_HI, 38, A6XX_HLSQ_PERFCTR_HLSQ_SEL_4 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_HLSQ_5_LO,
+		A6XX_RBBM_PERFCTR_HLSQ_5_HI, 39, A6XX_HLSQ_PERFCTR_HLSQ_SEL_5 },
+};
+
+static struct adreno_perfcount_register a6xx_perfcounters_vpc[] = {
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_VPC_0_LO,
+		A6XX_RBBM_PERFCTR_VPC_0_HI, 40, A6XX_VPC_PERFCTR_VPC_SEL_0 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_VPC_1_LO,
+		A6XX_RBBM_PERFCTR_VPC_1_HI, 41, A6XX_VPC_PERFCTR_VPC_SEL_1 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_VPC_2_LO,
+		A6XX_RBBM_PERFCTR_VPC_2_HI, 42, A6XX_VPC_PERFCTR_VPC_SEL_2 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_VPC_3_LO,
+		A6XX_RBBM_PERFCTR_VPC_3_HI, 43, A6XX_VPC_PERFCTR_VPC_SEL_3 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_VPC_4_LO,
+		A6XX_RBBM_PERFCTR_VPC_4_HI, 44, A6XX_VPC_PERFCTR_VPC_SEL_4 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_VPC_5_LO,
+		A6XX_RBBM_PERFCTR_VPC_5_HI, 45, A6XX_VPC_PERFCTR_VPC_SEL_5 },
+};
+
+static struct adreno_perfcount_register a6xx_perfcounters_ccu[] = {
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_CCU_0_LO,
+		A6XX_RBBM_PERFCTR_CCU_0_HI, 46, A6XX_RB_PERFCTR_CCU_SEL_0 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_CCU_1_LO,
+		A6XX_RBBM_PERFCTR_CCU_1_HI, 47, A6XX_RB_PERFCTR_CCU_SEL_1 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_CCU_2_LO,
+		A6XX_RBBM_PERFCTR_CCU_2_HI, 48, A6XX_RB_PERFCTR_CCU_SEL_2 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_CCU_3_LO,
+		A6XX_RBBM_PERFCTR_CCU_3_HI, 49, A6XX_RB_PERFCTR_CCU_SEL_3 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_CCU_4_LO,
+		A6XX_RBBM_PERFCTR_CCU_4_HI, 50, A6XX_RB_PERFCTR_CCU_SEL_4 },
+};
+
+static struct adreno_perfcount_register a6xx_perfcounters_tse[] = {
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_TSE_0_LO,
+		A6XX_RBBM_PERFCTR_TSE_0_HI, 51, A6XX_GRAS_PERFCTR_TSE_SEL_0 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_TSE_1_LO,
+		A6XX_RBBM_PERFCTR_TSE_1_HI, 52, A6XX_GRAS_PERFCTR_TSE_SEL_1 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_TSE_2_LO,
+		A6XX_RBBM_PERFCTR_TSE_2_HI, 53, A6XX_GRAS_PERFCTR_TSE_SEL_2 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_TSE_3_LO,
+		A6XX_RBBM_PERFCTR_TSE_3_HI, 54, A6XX_GRAS_PERFCTR_TSE_SEL_3 },
+};
+
+static struct adreno_perfcount_register a6xx_perfcounters_ras[] = {
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_RAS_0_LO,
+		A6XX_RBBM_PERFCTR_RAS_0_HI, 55, A6XX_GRAS_PERFCTR_RAS_SEL_0 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_RAS_1_LO,
+		A6XX_RBBM_PERFCTR_RAS_1_HI, 56, A6XX_GRAS_PERFCTR_RAS_SEL_1 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_RAS_2_LO,
+		A6XX_RBBM_PERFCTR_RAS_2_HI, 57, A6XX_GRAS_PERFCTR_RAS_SEL_2 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_RAS_3_LO,
+		A6XX_RBBM_PERFCTR_RAS_3_HI, 58, A6XX_GRAS_PERFCTR_RAS_SEL_3 },
+};
+
+static struct adreno_perfcount_register a6xx_perfcounters_uche[] = {
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_UCHE_0_LO,
+		A6XX_RBBM_PERFCTR_UCHE_0_HI, 59, A6XX_UCHE_PERFCTR_UCHE_SEL_0 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_UCHE_1_LO,
+		A6XX_RBBM_PERFCTR_UCHE_1_HI, 60, A6XX_UCHE_PERFCTR_UCHE_SEL_1 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_UCHE_2_LO,
+		A6XX_RBBM_PERFCTR_UCHE_2_HI, 61, A6XX_UCHE_PERFCTR_UCHE_SEL_2 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_UCHE_3_LO,
+		A6XX_RBBM_PERFCTR_UCHE_3_HI, 62, A6XX_UCHE_PERFCTR_UCHE_SEL_3 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_UCHE_4_LO,
+		A6XX_RBBM_PERFCTR_UCHE_4_HI, 63, A6XX_UCHE_PERFCTR_UCHE_SEL_4 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_UCHE_5_LO,
+		A6XX_RBBM_PERFCTR_UCHE_5_HI, 64, A6XX_UCHE_PERFCTR_UCHE_SEL_5 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_UCHE_6_LO,
+		A6XX_RBBM_PERFCTR_UCHE_6_HI, 65, A6XX_UCHE_PERFCTR_UCHE_SEL_6 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_UCHE_7_LO,
+		A6XX_RBBM_PERFCTR_UCHE_7_HI, 66, A6XX_UCHE_PERFCTR_UCHE_SEL_7 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_UCHE_8_LO,
+		A6XX_RBBM_PERFCTR_UCHE_8_HI, 67, A6XX_UCHE_PERFCTR_UCHE_SEL_8 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_UCHE_9_LO,
+		A6XX_RBBM_PERFCTR_UCHE_9_HI, 68, A6XX_UCHE_PERFCTR_UCHE_SEL_9 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_UCHE_10_LO,
+		A6XX_RBBM_PERFCTR_UCHE_10_HI, 69,
+					A6XX_UCHE_PERFCTR_UCHE_SEL_10 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_UCHE_11_LO,
+		A6XX_RBBM_PERFCTR_UCHE_11_HI, 70,
+					A6XX_UCHE_PERFCTR_UCHE_SEL_11 },
+};
+
+static struct adreno_perfcount_register a6xx_perfcounters_tp[] = {
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_TP_0_LO,
+		A6XX_RBBM_PERFCTR_TP_0_HI, 71, A6XX_TPL1_PERFCTR_TP_SEL_0 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_TP_1_LO,
+		A6XX_RBBM_PERFCTR_TP_1_HI, 72, A6XX_TPL1_PERFCTR_TP_SEL_1 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_TP_2_LO,
+		A6XX_RBBM_PERFCTR_TP_2_HI, 73, A6XX_TPL1_PERFCTR_TP_SEL_2 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_TP_3_LO,
+		A6XX_RBBM_PERFCTR_TP_3_HI, 74, A6XX_TPL1_PERFCTR_TP_SEL_3 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_TP_4_LO,
+		A6XX_RBBM_PERFCTR_TP_4_HI, 75, A6XX_TPL1_PERFCTR_TP_SEL_4 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_TP_5_LO,
+		A6XX_RBBM_PERFCTR_TP_5_HI, 76, A6XX_TPL1_PERFCTR_TP_SEL_5 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_TP_6_LO,
+		A6XX_RBBM_PERFCTR_TP_6_HI, 77, A6XX_TPL1_PERFCTR_TP_SEL_6 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_TP_7_LO,
+		A6XX_RBBM_PERFCTR_TP_7_HI, 78, A6XX_TPL1_PERFCTR_TP_SEL_7 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_TP_8_LO,
+		A6XX_RBBM_PERFCTR_TP_8_HI, 79, A6XX_TPL1_PERFCTR_TP_SEL_8 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_TP_9_LO,
+		A6XX_RBBM_PERFCTR_TP_9_HI, 80, A6XX_TPL1_PERFCTR_TP_SEL_9 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_TP_10_LO,
+		A6XX_RBBM_PERFCTR_TP_10_HI, 81, A6XX_TPL1_PERFCTR_TP_SEL_10 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_TP_11_LO,
+		A6XX_RBBM_PERFCTR_TP_11_HI, 82, A6XX_TPL1_PERFCTR_TP_SEL_11 },
+};
+
+static struct adreno_perfcount_register a6xx_perfcounters_sp[] = {
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_SP_0_LO,
+		A6XX_RBBM_PERFCTR_SP_0_HI, 83, A6XX_SP_PERFCTR_SP_SEL_0 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_SP_1_LO,
+		A6XX_RBBM_PERFCTR_SP_1_HI, 84, A6XX_SP_PERFCTR_SP_SEL_1 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_SP_2_LO,
+		A6XX_RBBM_PERFCTR_SP_2_HI, 85, A6XX_SP_PERFCTR_SP_SEL_2 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_SP_3_LO,
+		A6XX_RBBM_PERFCTR_SP_3_HI, 86, A6XX_SP_PERFCTR_SP_SEL_3 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_SP_4_LO,
+		A6XX_RBBM_PERFCTR_SP_4_HI, 87, A6XX_SP_PERFCTR_SP_SEL_4 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_SP_5_LO,
+		A6XX_RBBM_PERFCTR_SP_5_HI, 88, A6XX_SP_PERFCTR_SP_SEL_5 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_SP_6_LO,
+		A6XX_RBBM_PERFCTR_SP_6_HI, 89, A6XX_SP_PERFCTR_SP_SEL_6 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_SP_7_LO,
+		A6XX_RBBM_PERFCTR_SP_7_HI, 90, A6XX_SP_PERFCTR_SP_SEL_7 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_SP_8_LO,
+		A6XX_RBBM_PERFCTR_SP_8_HI, 91, A6XX_SP_PERFCTR_SP_SEL_8 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_SP_9_LO,
+		A6XX_RBBM_PERFCTR_SP_9_HI, 92, A6XX_SP_PERFCTR_SP_SEL_9 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_SP_10_LO,
+		A6XX_RBBM_PERFCTR_SP_10_HI, 93, A6XX_SP_PERFCTR_SP_SEL_10 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_SP_11_LO,
+		A6XX_RBBM_PERFCTR_SP_11_HI, 94, A6XX_SP_PERFCTR_SP_SEL_11 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_SP_12_LO,
+		A6XX_RBBM_PERFCTR_SP_12_HI, 95, A6XX_SP_PERFCTR_SP_SEL_12 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_SP_13_LO,
+		A6XX_RBBM_PERFCTR_SP_13_HI, 96, A6XX_SP_PERFCTR_SP_SEL_13 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_SP_14_LO,
+		A6XX_RBBM_PERFCTR_SP_14_HI, 97, A6XX_SP_PERFCTR_SP_SEL_14 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_SP_15_LO,
+		A6XX_RBBM_PERFCTR_SP_15_HI, 98, A6XX_SP_PERFCTR_SP_SEL_15 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_SP_16_LO,
+		A6XX_RBBM_PERFCTR_SP_16_HI, 99, A6XX_SP_PERFCTR_SP_SEL_16 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_SP_17_LO,
+		A6XX_RBBM_PERFCTR_SP_17_HI, 100, A6XX_SP_PERFCTR_SP_SEL_17 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_SP_18_LO,
+		A6XX_RBBM_PERFCTR_SP_18_HI, 101, A6XX_SP_PERFCTR_SP_SEL_18 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_SP_19_LO,
+		A6XX_RBBM_PERFCTR_SP_19_HI, 102, A6XX_SP_PERFCTR_SP_SEL_19 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_SP_20_LO,
+		A6XX_RBBM_PERFCTR_SP_20_HI, 103, A6XX_SP_PERFCTR_SP_SEL_20 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_SP_21_LO,
+		A6XX_RBBM_PERFCTR_SP_21_HI, 104, A6XX_SP_PERFCTR_SP_SEL_21 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_SP_22_LO,
+		A6XX_RBBM_PERFCTR_SP_22_HI, 105, A6XX_SP_PERFCTR_SP_SEL_22 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_SP_23_LO,
+		A6XX_RBBM_PERFCTR_SP_23_HI, 106, A6XX_SP_PERFCTR_SP_SEL_23 },
+};
+
+static struct adreno_perfcount_register a6xx_perfcounters_rb[] = {
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_RB_0_LO,
+		A6XX_RBBM_PERFCTR_RB_0_HI, 107, A6XX_RB_PERFCTR_RB_SEL_0 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_RB_1_LO,
+		A6XX_RBBM_PERFCTR_RB_1_HI, 108, A6XX_RB_PERFCTR_RB_SEL_1 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_RB_2_LO,
+		A6XX_RBBM_PERFCTR_RB_2_HI, 109, A6XX_RB_PERFCTR_RB_SEL_2 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_RB_3_LO,
+		A6XX_RBBM_PERFCTR_RB_3_HI, 110, A6XX_RB_PERFCTR_RB_SEL_3 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_RB_4_LO,
+		A6XX_RBBM_PERFCTR_RB_4_HI, 111, A6XX_RB_PERFCTR_RB_SEL_4 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_RB_5_LO,
+		A6XX_RBBM_PERFCTR_RB_5_HI, 112, A6XX_RB_PERFCTR_RB_SEL_5 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_RB_6_LO,
+		A6XX_RBBM_PERFCTR_RB_6_HI, 113, A6XX_RB_PERFCTR_RB_SEL_6 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_RB_7_LO,
+		A6XX_RBBM_PERFCTR_RB_7_HI, 114, A6XX_RB_PERFCTR_RB_SEL_7 },
+};
+
+static struct adreno_perfcount_register a6xx_perfcounters_vsc[] = {
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_VSC_0_LO,
+		A6XX_RBBM_PERFCTR_VSC_0_HI, 115, A6XX_VSC_PERFCTR_VSC_SEL_0 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_VSC_1_LO,
+		A6XX_RBBM_PERFCTR_VSC_1_HI, 116, A6XX_VSC_PERFCTR_VSC_SEL_1 },
+};
+
+static struct adreno_perfcount_register a6xx_perfcounters_lrz[] = {
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_LRZ_0_LO,
+		A6XX_RBBM_PERFCTR_LRZ_0_HI, 117, A6XX_GRAS_PERFCTR_LRZ_SEL_0 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_LRZ_1_LO,
+		A6XX_RBBM_PERFCTR_LRZ_1_HI, 118, A6XX_GRAS_PERFCTR_LRZ_SEL_1 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_LRZ_2_LO,
+		A6XX_RBBM_PERFCTR_LRZ_2_HI, 119, A6XX_GRAS_PERFCTR_LRZ_SEL_2 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_LRZ_3_LO,
+		A6XX_RBBM_PERFCTR_LRZ_3_HI, 120, A6XX_GRAS_PERFCTR_LRZ_SEL_3 },
+};
+
+static struct adreno_perfcount_register a6xx_perfcounters_cmp[] = {
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_CMP_0_LO,
+		A6XX_RBBM_PERFCTR_CMP_0_HI, 121, A6XX_RB_PERFCTR_CMP_SEL_0 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_CMP_1_LO,
+		A6XX_RBBM_PERFCTR_CMP_1_HI, 122, A6XX_RB_PERFCTR_CMP_SEL_1 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_CMP_2_LO,
+		A6XX_RBBM_PERFCTR_CMP_2_HI, 123, A6XX_RB_PERFCTR_CMP_SEL_2 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_CMP_3_LO,
+		A6XX_RBBM_PERFCTR_CMP_3_HI, 124, A6XX_RB_PERFCTR_CMP_SEL_3 },
+};
+
+static struct adreno_perfcount_register a6xx_perfcounters_vbif[] = {
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_VBIF_PERF_CNT_LOW0,
+		A6XX_VBIF_PERF_CNT_HIGH0, -1, A6XX_VBIF_PERF_CNT_SEL0 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_VBIF_PERF_CNT_LOW1,
+		A6XX_VBIF_PERF_CNT_HIGH1, -1, A6XX_VBIF_PERF_CNT_SEL1 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_VBIF_PERF_CNT_LOW2,
+		A6XX_VBIF_PERF_CNT_HIGH2, -1, A6XX_VBIF_PERF_CNT_SEL2 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_VBIF_PERF_CNT_LOW3,
+		A6XX_VBIF_PERF_CNT_HIGH3, -1, A6XX_VBIF_PERF_CNT_SEL3 },
+};
+
+static struct adreno_perfcount_register a6xx_perfcounters_vbif_pwr[] = {
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_VBIF_PERF_PWR_CNT_LOW0,
+		A6XX_VBIF_PERF_PWR_CNT_HIGH0, -1, A6XX_VBIF_PERF_PWR_CNT_EN0 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_VBIF_PERF_PWR_CNT_LOW1,
+		A6XX_VBIF_PERF_PWR_CNT_HIGH1, -1, A6XX_VBIF_PERF_PWR_CNT_EN1 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_VBIF_PERF_PWR_CNT_LOW2,
+		A6XX_VBIF_PERF_PWR_CNT_HIGH2, -1, A6XX_VBIF_PERF_PWR_CNT_EN2 },
+};
+
+
+static struct adreno_perfcount_register a6xx_perfcounters_gbif[] = {
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_GBIF_PERF_CNT_LOW0,
+		A6XX_GBIF_PERF_CNT_HIGH0, -1, A6XX_GBIF_PERF_CNT_SEL },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_GBIF_PERF_CNT_LOW1,
+		A6XX_GBIF_PERF_CNT_HIGH1, -1, A6XX_GBIF_PERF_CNT_SEL },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_GBIF_PERF_CNT_LOW2,
+		A6XX_GBIF_PERF_CNT_HIGH2, -1, A6XX_GBIF_PERF_CNT_SEL },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_GBIF_PERF_CNT_LOW3,
+		A6XX_GBIF_PERF_CNT_HIGH3, -1, A6XX_GBIF_PERF_CNT_SEL },
+};
+
+static struct adreno_perfcount_register a6xx_perfcounters_gbif_pwr[] = {
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_GBIF_PWR_CNT_LOW0,
+		A6XX_GBIF_PWR_CNT_HIGH0, -1, A6XX_GBIF_PERF_PWR_CNT_EN },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_GBIF_PWR_CNT_LOW1,
+		A6XX_GBIF_PWR_CNT_HIGH1, -1, A6XX_GBIF_PERF_PWR_CNT_EN },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_GBIF_PWR_CNT_LOW2,
+		A6XX_GBIF_PWR_CNT_HIGH2, -1, A6XX_GBIF_PERF_PWR_CNT_EN },
+};
+
+static struct adreno_perfcount_register a6xx_perfcounters_alwayson[] = {
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_CP_ALWAYS_ON_COUNTER_LO,
+		A6XX_CP_ALWAYS_ON_COUNTER_HI, -1 },
+};
+
+static struct adreno_perfcount_register a6xx_perfcounters_glc[] = {
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_GLC_0_LO,
+		A6XX_RBBM_PERFCTR_GLC_0_HI, -1, A6XX_RB_PERFCTR_GLC_SEL_0 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_GLC_1_LO,
+		A6XX_RBBM_PERFCTR_GLC_1_HI, -1, A6XX_RB_PERFCTR_GLC_SEL_1 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_GLC_2_LO,
+		A6XX_RBBM_PERFCTR_GLC_2_HI, -1, A6XX_RB_PERFCTR_GLC_SEL_2 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_GLC_3_LO,
+		A6XX_RBBM_PERFCTR_GLC_3_HI, -1, A6XX_RB_PERFCTR_GLC_SEL_3 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_GLC_4_LO,
+		A6XX_RBBM_PERFCTR_GLC_4_HI, -1, A6XX_RB_PERFCTR_GLC_SEL_4 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_GLC_5_LO,
+		A6XX_RBBM_PERFCTR_GLC_5_HI, -1, A6XX_RB_PERFCTR_GLC_SEL_5 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_GLC_6_LO,
+		A6XX_RBBM_PERFCTR_GLC_6_HI, -1, A6XX_RB_PERFCTR_GLC_SEL_6 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_GLC_7_LO,
+		A6XX_RBBM_PERFCTR_GLC_7_HI, -1, A6XX_RB_PERFCTR_GLC_SEL_7 },
+};
+
+static struct adreno_perfcount_register a6xx_perfcounters_fche[] = {
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_FCHE_0_LO,
+		A6XX_RBBM_PERFCTR_FCHE_0_HI, -1, A6XX_RB_PERFCTR_FCHE_SEL_0 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_FCHE_1_LO,
+		A6XX_RBBM_PERFCTR_FCHE_1_HI, -1, A6XX_RB_PERFCTR_FCHE_SEL_1 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_FCHE_2_LO,
+		A6XX_RBBM_PERFCTR_FCHE_2_HI, -1, A6XX_RB_PERFCTR_FCHE_SEL_2 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_FCHE_3_LO,
+		A6XX_RBBM_PERFCTR_FCHE_3_HI, -1, A6XX_RB_PERFCTR_FCHE_SEL_3 },
+};
+
+static struct adreno_perfcount_register a6xx_perfcounters_mhub[] = {
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_MHUB_0_LO,
+		A6XX_RBBM_PERFCTR_MHUB_0_HI, -1, A6XX_RB_PERFCTR_MHUB_SEL_0 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_MHUB_1_LO,
+		A6XX_RBBM_PERFCTR_MHUB_1_HI, -1, A6XX_RB_PERFCTR_MHUB_SEL_1 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_MHUB_2_LO,
+		A6XX_RBBM_PERFCTR_MHUB_2_HI, -1, A6XX_RB_PERFCTR_MHUB_SEL_2 },
+	{ KGSL_PERFCOUNTER_NOT_USED, 0, 0, A6XX_RBBM_PERFCTR_MHUB_3_LO,
+		A6XX_RBBM_PERFCTR_MHUB_3_HI, -1, A6XX_RB_PERFCTR_MHUB_SEL_3 },
+};
+
+/*
+ * ADRENO_PERFCOUNTER_GROUP_RESTORE flag is enabled by default
+ * because most of the perfcounter groups need to be restored
+ * as part of preemption and IFPC. Perfcounter groups that are
+ * not restored as part of preemption and IFPC should be defined
+ * using A6XX_PERFCOUNTER_GROUP_FLAGS macro
+ */
+#define A6XX_PERFCOUNTER_GROUP(offset, name) \
+	ADRENO_PERFCOUNTER_GROUP_FLAGS(a6xx, offset, name, \
+	ADRENO_PERFCOUNTER_GROUP_RESTORE)
+
+#define A6XX_PERFCOUNTER_GROUP_FLAGS(offset, name, flags) \
+	ADRENO_PERFCOUNTER_GROUP_FLAGS(a6xx, offset, name, flags)
+
+#define A6XX_POWER_COUNTER_GROUP(offset, name) \
+	ADRENO_POWER_COUNTER_GROUP(a6xx, offset, name)
+
+static struct adreno_perfcount_group a6xx_perfcounter_groups
+				[KGSL_PERFCOUNTER_GROUP_MAX] = {
+	A6XX_PERFCOUNTER_GROUP(CP, cp),
+	A6XX_PERFCOUNTER_GROUP_FLAGS(RBBM, rbbm, 0),
+	A6XX_PERFCOUNTER_GROUP(PC, pc),
+	A6XX_PERFCOUNTER_GROUP(VFD, vfd),
+	A6XX_PERFCOUNTER_GROUP(HLSQ, hlsq),
+	A6XX_PERFCOUNTER_GROUP(VPC, vpc),
+	A6XX_PERFCOUNTER_GROUP(CCU, ccu),
+	A6XX_PERFCOUNTER_GROUP(CMP, cmp),
+	A6XX_PERFCOUNTER_GROUP(TSE, tse),
+	A6XX_PERFCOUNTER_GROUP(RAS, ras),
+	A6XX_PERFCOUNTER_GROUP(LRZ, lrz),
+	A6XX_PERFCOUNTER_GROUP(UCHE, uche),
+	A6XX_PERFCOUNTER_GROUP(TP, tp),
+	A6XX_PERFCOUNTER_GROUP(SP, sp),
+	A6XX_PERFCOUNTER_GROUP(RB, rb),
+	A6XX_PERFCOUNTER_GROUP(VSC, vsc),
+	A6XX_PERFCOUNTER_GROUP_FLAGS(VBIF, vbif, 0),
+	A6XX_PERFCOUNTER_GROUP_FLAGS(VBIF_PWR, vbif_pwr,
+		ADRENO_PERFCOUNTER_GROUP_FIXED),
+	A6XX_PERFCOUNTER_GROUP_FLAGS(ALWAYSON, alwayson,
+		ADRENO_PERFCOUNTER_GROUP_FIXED),
+};
+
+static struct adreno_perfcounters a6xx_perfcounters = {
+	a6xx_perfcounter_groups,
+	ARRAY_SIZE(a6xx_perfcounter_groups),
+};
+
+static void a6xx_efuse_speed_bin(struct adreno_device *adreno_dev)
 {
-	const struct adreno_gpudev *gpudev = gpucore->gpudev;
+	unsigned int val;
+	unsigned int speed_bin[3];
+	struct kgsl_device *device = &adreno_dev->dev;
 
-	adreno_dev->gpucore = gpucore;
-	adreno_dev->chipid = chipid;
+	if (of_property_read_u32_array(device->pdev->dev.of_node,
+		"qcom,gpu-speed-bin", speed_bin, 3))
+		return;
 
-	adreno_reg_offset_init(gpudev->reg_offsets);
+	adreno_efuse_read_u32(adreno_dev, speed_bin[0], &val);
 
-	adreno_dev->hwcg_enabled = true;
+	adreno_dev->speed_bin = (val & speed_bin[1]) >> speed_bin[2];
+}
 
-	adreno_dev->preempt.preempt_level = 1;
-	adreno_dev->preempt.skipsaverestore = true;
-	adreno_dev->preempt.usesgmem = true;
+static const struct {
+	int (*check)(struct adreno_device *adreno_dev);
+	void (*func)(struct adreno_device *adreno_dev);
+} a6xx_efuse_funcs[] = {
+	{ adreno_is_a615_family, a6xx_efuse_speed_bin },
+	{ adreno_is_a612, a6xx_efuse_speed_bin },
+};
+
+static void a6xx_check_features(struct adreno_device *adreno_dev)
+{
+	unsigned int i;
+
+	if (adreno_efuse_map(adreno_dev))
+		return;
+	for (i = 0; i < ARRAY_SIZE(a6xx_efuse_funcs); i++) {
+		if (a6xx_efuse_funcs[i].check(adreno_dev))
+			a6xx_efuse_funcs[i].func(adreno_dev);
+	}
+
+	adreno_efuse_unmap(adreno_dev);
+}
+static void a6xx_platform_setup(struct adreno_device *adreno_dev)
+{
+	struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
+
+	if (adreno_has_gbif(adreno_dev)) {
+		a6xx_perfcounter_groups[KGSL_PERFCOUNTER_GROUP_VBIF].regs =
+				a6xx_perfcounters_gbif;
+		a6xx_perfcounter_groups[KGSL_PERFCOUNTER_GROUP_VBIF].reg_count
+				= ARRAY_SIZE(a6xx_perfcounters_gbif);
+
+		a6xx_perfcounter_groups[KGSL_PERFCOUNTER_GROUP_VBIF_PWR].regs =
+				a6xx_perfcounters_gbif_pwr;
+		a6xx_perfcounter_groups[
+			KGSL_PERFCOUNTER_GROUP_VBIF_PWR].reg_count
+				= ARRAY_SIZE(a6xx_perfcounters_gbif_pwr);
+
+		gpudev->gbif_client_halt_mask = A6XX_GBIF_CLIENT_HALT_MASK;
+		gpudev->gbif_arb_halt_mask = A6XX_GBIF_ARB_HALT_MASK;
+		gpudev->gbif_gx_halt_mask = A6XX_GBIF_GX_HALT_MASK;
+	} else
+		gpudev->vbif_xin_halt_ctrl0_mask =
+				A6XX_VBIF_XIN_HALT_CTRL0_MASK;
+
+	if (adreno_is_a702(adreno_dev)) {
+		a6xx_perfcounter_groups[KGSL_PERFCOUNTER_GROUP_GLC].regs =
+				a6xx_perfcounters_glc;
+		a6xx_perfcounter_groups[KGSL_PERFCOUNTER_GROUP_GLC].reg_count
+				= ARRAY_SIZE(a6xx_perfcounters_glc);
+
+		a6xx_perfcounter_groups[KGSL_PERFCOUNTER_GROUP_FCHE].regs =
+				a6xx_perfcounters_fche;
+		a6xx_perfcounter_groups[KGSL_PERFCOUNTER_GROUP_FCHE].reg_count
+				= ARRAY_SIZE(a6xx_perfcounters_fche);
+
+		a6xx_perfcounter_groups[KGSL_PERFCOUNTER_GROUP_MHUB].regs =
+				a6xx_perfcounters_mhub;
+		a6xx_perfcounter_groups[KGSL_PERFCOUNTER_GROUP_MHUB].reg_count
+				= ARRAY_SIZE(a6xx_perfcounters_mhub);
+	}
 
 	/* Set the GPU busy counter for frequency scaling */
 	adreno_dev->perfctr_pwr_lo = A6XX_GMU_CX_GMU_POWER_COUNTER_XOCLK_0_L;
@@ -2356,34 +2424,14 @@ int a6xx_probe_common(struct platform_device *pdev,
 		adreno_dev->perfctr_ifpc_lo =
 			A6XX_GMU_CX_GMU_POWER_COUNTER_XOCLK_4_L;
 
-	return adreno_device_probe(pdev, adreno_dev);
-}
+	if (ADRENO_FEATURE(adreno_dev, ADRENO_SPTP_PC))
+		set_bit(ADRENO_SPTP_PC_CTRL, &adreno_dev->pwrctrl_flag);
 
-static int a6xx_probe(struct platform_device *pdev,
-		u32 chipid, const struct adreno_gpu_core *gpucore)
-{
-	struct adreno_device *adreno_dev;
-	struct kgsl_device *device;
-	int ret;
+	if (!ADRENO_FEATURE(adreno_dev, ADRENO_APRIV))
+		gpudev->cp_rb_cntl |= (1 << 27);
 
-	adreno_dev = (struct adreno_device *)
-		of_device_get_match_data(&pdev->dev);
-
-	memset(adreno_dev, 0, sizeof(*adreno_dev));
-
-	ret = a6xx_probe_common(pdev, adreno_dev, chipid, gpucore);
-	if (ret)
-		return ret;
-
-	device = KGSL_DEVICE(adreno_dev);
-
-	timer_setup(&device->idle_timer, kgsl_timer, 0);
-
-	INIT_WORK(&device->idle_check_ws, kgsl_idle_check);
-
-	adreno_dev->irq_mask = A6XX_INT_MASK;
-
-	return 0;
+	/* Check efuse bits for various capabilties */
+	a6xx_check_features(adreno_dev);
 }
 
 
@@ -2414,6 +2462,8 @@ static unsigned int a6xx_register_offsets[ADRENO_REG_REGISTER_MAX] = {
 	ADRENO_REG_DEFINE(ADRENO_REG_CP_RB_WPTR, A6XX_CP_RB_WPTR),
 	ADRENO_REG_DEFINE(ADRENO_REG_CP_RB_CNTL, A6XX_CP_RB_CNTL),
 	ADRENO_REG_DEFINE(ADRENO_REG_CP_ME_CNTL, A6XX_CP_SQE_CNTL),
+	ADRENO_REG_DEFINE(ADRENO_REG_CP_CNTL, A6XX_CP_MISC_CNTL),
+	ADRENO_REG_DEFINE(ADRENO_REG_CP_HW_FAULT, A6XX_CP_HW_FAULT),
 	ADRENO_REG_DEFINE(ADRENO_REG_CP_IB1_BASE, A6XX_CP_IB1_BASE),
 	ADRENO_REG_DEFINE(ADRENO_REG_CP_IB1_BASE_HI, A6XX_CP_IB1_BASE_HI),
 	ADRENO_REG_DEFINE(ADRENO_REG_CP_IB1_BUFSZ, A6XX_CP_IB1_REM_SIZE),
@@ -2447,6 +2497,7 @@ static unsigned int a6xx_register_offsets[ADRENO_REG_REGISTER_MAX] = {
 			A6XX_CP_CONTEXT_SWITCH_LEVEL_STATUS),
 	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_STATUS, A6XX_RBBM_STATUS),
 	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_STATUS3, A6XX_RBBM_STATUS3),
+	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_PERFCTR_CTL, A6XX_RBBM_PERFCTR_CNTL),
 	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_PERFCTR_LOAD_CMD0,
 					A6XX_RBBM_PERFCTR_LOAD_CMD0),
 	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_PERFCTR_LOAD_CMD1,
@@ -2459,20 +2510,90 @@ static unsigned int a6xx_register_offsets[ADRENO_REG_REGISTER_MAX] = {
 	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_INT_0_MASK, A6XX_RBBM_INT_0_MASK),
 	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_INT_0_STATUS, A6XX_RBBM_INT_0_STATUS),
 	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_CLOCK_CTL, A6XX_RBBM_CLOCK_CNTL),
+	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_INT_CLEAR_CMD,
+				A6XX_RBBM_INT_CLEAR_CMD),
 	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_SW_RESET_CMD, A6XX_RBBM_SW_RESET_CMD),
+	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_BLOCK_SW_RESET_CMD,
+					  A6XX_RBBM_BLOCK_SW_RESET_CMD),
+	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_BLOCK_SW_RESET_CMD2,
+					  A6XX_RBBM_BLOCK_SW_RESET_CMD2),
 	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_PERFCTR_LOAD_VALUE_LO,
 				A6XX_RBBM_PERFCTR_LOAD_VALUE_LO),
 	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_PERFCTR_LOAD_VALUE_HI,
 				A6XX_RBBM_PERFCTR_LOAD_VALUE_HI),
 	ADRENO_REG_DEFINE(ADRENO_REG_VBIF_VERSION, A6XX_VBIF_VERSION),
+	ADRENO_REG_DEFINE(ADRENO_REG_VBIF_XIN_HALT_CTRL0,
+				A6XX_VBIF_XIN_HALT_CTRL0),
+	ADRENO_REG_DEFINE(ADRENO_REG_VBIF_XIN_HALT_CTRL1,
+				A6XX_VBIF_XIN_HALT_CTRL1),
+	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_GPR0_CNTL, A6XX_RBBM_GPR0_CNTL),
+	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_VBIF_GX_RESET_STATUS,
+				A6XX_RBBM_VBIF_GX_RESET_STATUS),
+	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_GBIF_HALT,
+				A6XX_RBBM_GBIF_HALT),
+	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_GBIF_HALT_ACK,
+				A6XX_RBBM_GBIF_HALT_ACK),
+	ADRENO_REG_DEFINE(ADRENO_REG_GBIF_HALT, A6XX_GBIF_HALT),
+	ADRENO_REG_DEFINE(ADRENO_REG_GBIF_HALT_ACK, A6XX_GBIF_HALT_ACK),
+	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_ALWAYSON_COUNTER_LO,
+				A6XX_GMU_ALWAYS_ON_COUNTER_L),
+	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_ALWAYSON_COUNTER_HI,
+				A6XX_GMU_ALWAYS_ON_COUNTER_H),
+	ADRENO_REG_DEFINE(ADRENO_REG_GMU_AO_AHB_FENCE_CTRL,
+				A6XX_GMU_AO_AHB_FENCE_CTRL),
+	ADRENO_REG_DEFINE(ADRENO_REG_GMU_AO_INTERRUPT_EN,
+				A6XX_GMU_AO_INTERRUPT_EN),
+	ADRENO_REG_DEFINE(ADRENO_REG_GMU_AO_HOST_INTERRUPT_CLR,
+				A6XX_GMU_AO_HOST_INTERRUPT_CLR),
+	ADRENO_REG_DEFINE(ADRENO_REG_GMU_AO_HOST_INTERRUPT_STATUS,
+				A6XX_GMU_AO_HOST_INTERRUPT_STATUS),
 	ADRENO_REG_DEFINE(ADRENO_REG_GMU_AO_HOST_INTERRUPT_MASK,
 				A6XX_GMU_AO_HOST_INTERRUPT_MASK),
+	ADRENO_REG_DEFINE(ADRENO_REG_GMU_PWR_COL_KEEPALIVE,
+				A6XX_GMU_GMU_PWR_COL_KEEPALIVE),
 	ADRENO_REG_DEFINE(ADRENO_REG_GMU_AHB_FENCE_STATUS,
 				A6XX_GMU_AHB_FENCE_STATUS),
+	ADRENO_REG_DEFINE(ADRENO_REG_GMU_HFI_CTRL_STATUS,
+				A6XX_GMU_HFI_CTRL_STATUS),
+	ADRENO_REG_DEFINE(ADRENO_REG_GMU_HFI_VERSION_INFO,
+				A6XX_GMU_HFI_VERSION_INFO),
+	ADRENO_REG_DEFINE(ADRENO_REG_GMU_HFI_SFR_ADDR,
+				A6XX_GMU_HFI_SFR_ADDR),
+	ADRENO_REG_DEFINE(ADRENO_REG_GMU_RPMH_POWER_STATE,
+				A6XX_GPU_GMU_CX_GMU_RPMH_POWER_STATE),
+	ADRENO_REG_DEFINE(ADRENO_REG_GMU_GMU2HOST_INTR_CLR,
+				A6XX_GMU_GMU2HOST_INTR_CLR),
+	ADRENO_REG_DEFINE(ADRENO_REG_GMU_GMU2HOST_INTR_INFO,
+				A6XX_GMU_GMU2HOST_INTR_INFO),
 	ADRENO_REG_DEFINE(ADRENO_REG_GMU_GMU2HOST_INTR_MASK,
 				A6XX_GMU_GMU2HOST_INTR_MASK),
-	ADRENO_REG_DEFINE(ADRENO_REG_GMU_AO_RBBM_INT_UNMASKED_STATUS,
+	ADRENO_REG_DEFINE(ADRENO_REG_GMU_HOST2GMU_INTR_SET,
+				A6XX_GMU_HOST2GMU_INTR_SET),
+	ADRENO_REG_DEFINE(ADRENO_REG_GMU_HOST2GMU_INTR_CLR,
+				A6XX_GMU_HOST2GMU_INTR_CLR),
+	ADRENO_REG_DEFINE(ADRENO_REG_GMU_HOST2GMU_INTR_RAW_INFO,
+				A6XX_GMU_HOST2GMU_INTR_RAW_INFO),
+	ADRENO_REG_DEFINE(ADRENO_REG_GMU_NMI_CONTROL_STATUS,
+				A6XX_GMU_NMI_CONTROL_STATUS),
+	ADRENO_REG_DEFINE(ADRENO_REG_GMU_CM3_CFG,
+				A6XX_GMU_CM3_CFG),
+	ADRENO_REG_DEFINE(ADRENO_REG_GMU_RBBM_INT_UNMASKED_STATUS,
 				A6XX_GMU_RBBM_INT_UNMASKED_STATUS),
+	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_SECVID_TRUST_CONTROL,
+				A6XX_RBBM_SECVID_TRUST_CNTL),
+	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_SECVID_TSB_TRUSTED_BASE,
+				A6XX_RBBM_SECVID_TSB_TRUSTED_BASE_LO),
+	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_SECVID_TSB_TRUSTED_BASE_HI,
+				A6XX_RBBM_SECVID_TSB_TRUSTED_BASE_HI),
+	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_SECVID_TSB_TRUSTED_SIZE,
+				A6XX_RBBM_SECVID_TSB_TRUSTED_SIZE),
+	ADRENO_REG_DEFINE(ADRENO_REG_RBBM_SECVID_TSB_CONTROL,
+				A6XX_RBBM_SECVID_TSB_CNTL),
+};
+
+static const struct adreno_reg_offsets a6xx_reg_offsets = {
+	.offsets = a6xx_register_offsets,
+	.offset_0 = ADRENO_REG_REGISTER_MAX,
 };
 
 static int cpu_gpu_lock(struct cpu_gpu_lock *lock)
@@ -2518,10 +2639,10 @@ static void cpu_gpu_unlock(struct cpu_gpu_lock *lock)
 	lock->flag_kmd = 0;
 }
 
-int a6xx_perfcounter_update(struct adreno_device *adreno_dev,
+static int a6xx_perfcounter_update(struct adreno_device *adreno_dev,
 	struct adreno_perfcount_register *reg, bool update_reg)
 {
-	void *ptr = adreno_dev->pwrup_reglist->hostptr;
+	void *ptr = adreno_dev->pwrup_reglist.hostptr;
 	struct cpu_gpu_lock *lock = ptr;
 	u32 *data = ptr + sizeof(*lock);
 	int i, offset = 0;
@@ -2542,22 +2663,24 @@ int a6xx_perfcounter_update(struct adreno_device *adreno_dev,
 			goto update;
 		}
 
-		if (data[offset] == A6XX_RBBM_PERFCTR_CNTL)
-			break;
-
 		offset += 2;
 	}
 
 	/*
-	 * For all targets A6XX_RBBM_PERFCTR_CNTL needs to be the last entry,
+	 * For a612 targets A6XX_RBBM_PERFCTR_CNTL needs to be the last entry,
 	 * so overwrite the existing A6XX_RBBM_PERFCNTL_CTRL and add it back to
-	 * the end.
+	 * the end. All other targets just append the new counter to the end.
 	 */
+	if (adreno_is_a612(adreno_dev)) {
+		data[offset - 2] = reg->select;
+		data[offset - 1] = reg->countable;
 
-	data[offset] = reg->select;
-	data[offset + 1] = reg->countable;
-	data[offset + 2] = A6XX_RBBM_PERFCTR_CNTL,
-	data[offset + 3] = 1;
+		data[offset] = A6XX_RBBM_PERFCTR_CNTL,
+		data[offset + 1] = 1;
+	} else {
+		data[offset] = reg->select;
+		data[offset + 1] = reg->countable;
+	}
 
 	lock->list_length += 2;
 
@@ -2570,10 +2693,12 @@ update:
 	return 0;
 }
 
-#if IS_ENABLED(CONFIG_COMMON_CLK_QCOM)
 static void a6xx_clk_set_options(struct adreno_device *adreno_dev,
 	const char *name, struct clk *clk, bool on)
 {
+	if (!adreno_is_a610(adreno_dev) && !adreno_is_a702(adreno_dev))
+		return;
+
 	/* Handle clock settings for GFX PSCBCs */
 	if (on) {
 		if (!strcmp(name, "mem_iface_clk")) {
@@ -2590,224 +2715,43 @@ static void a6xx_clk_set_options(struct adreno_device *adreno_dev,
 		}
 	}
 }
-#endif
 
-u64 a6xx_read_alwayson(struct adreno_device *adreno_dev)
-{
-	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-	u32 lo = 0, hi = 0, tmp = 0;
-
-	if (!gmu_core_isenabled(device)) {
-		kgsl_regread(device, A6XX_CP_ALWAYS_ON_COUNTER_LO, &lo);
-		kgsl_regread(device, A6XX_CP_ALWAYS_ON_COUNTER_HI, &hi);
-	} else {
-		/* Always use the GMU AO counter when doing a AHB read */
-		gmu_core_regread(device, A6XX_GMU_ALWAYS_ON_COUNTER_H, &hi);
-		gmu_core_regread(device, A6XX_GMU_ALWAYS_ON_COUNTER_L, &lo);
-
-		/* Check for overflow */
-		gmu_core_regread(device, A6XX_GMU_ALWAYS_ON_COUNTER_H, &tmp);
-
-		if (hi != tmp) {
-			gmu_core_regread(device, A6XX_GMU_ALWAYS_ON_COUNTER_L,
-				&lo);
-			hi = tmp;
-		}
-	}
-
-	return (((u64) hi) << 32) | lo;
-}
-
-static void a619_holi_regulator_disable_poll(struct kgsl_device *device)
-{
-	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
-
-	/* Set the parent in retention voltage to disable CPR interrupts */
-	kgsl_regulator_set_voltage(device->dev, pwr->gx_gdsc_parent,
-			pwr->gx_gdsc_parent_min_corner);
-
-	if (!kgsl_regulator_disable_wait(pwr->gx_gdsc, 200))
-		dev_err(device->dev, "Regulator vdd is stuck on\n");
-
-	/* Remove the vote for the vdd parent supply */
-	kgsl_regulator_set_voltage(device->dev, pwr->gx_gdsc_parent, 0);
-
-	a6xx_cx_regulator_disable_wait(pwr->cx_gdsc, device, 200);
-
-}
-
-const struct adreno_gpudev adreno_a6xx_gpudev = {
-	.reg_offsets = a6xx_register_offsets,
-	.probe = a6xx_probe,
+struct adreno_gpudev adreno_a6xx_gpudev = {
+	.reg_offsets = &a6xx_reg_offsets,
 	.start = a6xx_start,
 	.snapshot = a6xx_snapshot,
+	.irq = &a6xx_irq,
+	.irq_trace = trace_kgsl_a5xx_irq_status,
+	.num_prio_levels = KGSL_PRIORITY_MAX_RB_LEVELS,
+	.cp_rb_cntl = A6XX_CP_RB_CNTL_DEFAULT,
+	.platform_setup = a6xx_platform_setup,
 	.init = a6xx_init,
-	.irq_handler = a6xx_irq_handler,
 	.rb_start = a6xx_rb_start,
+	.regulator_enable = a6xx_sptprac_enable,
+	.regulator_disable = a6xx_sptprac_disable,
+	.perfcounters = &a6xx_perfcounters,
 	.read_throttling_counters = a6xx_read_throttling_counters,
 	.microcode_read = a6xx_microcode_read,
+	.enable_64bit = a6xx_enable_64bit,
+	.llc_configure_gpu_scid = a6xx_llc_configure_gpu_scid,
+	.llc_configure_gpuhtw_scid = a6xx_llc_configure_gpuhtw_scid,
+	.llc_enable_overrides = a6xx_llc_enable_overrides,
 	.gpu_keepalive = a6xx_gpu_keepalive,
-	.hw_isidle = a6xx_hw_isidle,
+	.hw_isidle = a6xx_hw_isidle, /* Replaced by NULL if GMU is disabled */
 	.iommu_fault_block = a6xx_iommu_fault_block,
 	.reset = a6xx_reset,
+	.soft_reset = a6xx_soft_reset,
 	.preemption_pre_ibsubmit = a6xx_preemption_pre_ibsubmit,
 	.preemption_post_ibsubmit = a6xx_preemption_post_ibsubmit,
 	.preemption_init = a6xx_preemption_init,
+	.preemption_close = a6xx_preemption_close,
 	.preemption_schedule = a6xx_preemption_schedule,
 	.set_marker = a6xx_set_marker,
 	.preemption_context_init = a6xx_preemption_context_init,
+	.preemption_context_destroy = a6xx_preemption_context_destroy,
+	.sptprac_is_on = a6xx_sptprac_is_on,
 	.ccu_invalidate = a6xx_ccu_invalidate,
-#ifdef CONFIG_QCOM_KGSL_CORESIGHT
+	.perfcounter_update = a6xx_perfcounter_update,
 	.coresight = {&a6xx_coresight, &a6xx_coresight_cx},
-#endif
-#if IS_ENABLED(CONFIG_COMMON_CLK_QCOM)
 	.clk_set_options = a6xx_clk_set_options,
-#endif
-	.read_alwayson = a6xx_read_alwayson,
-	.power_ops = &adreno_power_operations,
-	.clear_pending_transactions = a6xx_clear_pending_transactions,
-	.deassert_gbif_halt = a6xx_deassert_gbif_halt,
-};
-
-const struct adreno_gpudev adreno_a6xx_hwsched_gpudev = {
-	.reg_offsets = a6xx_register_offsets,
-	.probe = a6xx_hwsched_probe,
-	.snapshot = a6xx_hwsched_snapshot,
-	.irq_handler = a6xx_irq_handler,
-	.read_throttling_counters = a6xx_read_throttling_counters,
-	.iommu_fault_block = a6xx_iommu_fault_block,
-	.preemption_context_init = a6xx_preemption_context_init,
-	.context_detach = a6xx_hwsched_context_detach,
-#ifdef CONFIG_QCOM_KGSL_CORESIGHT
-	.coresight = {&a6xx_coresight, &a6xx_coresight_cx},
-#endif
-	.read_alwayson = a6xx_read_alwayson,
-	.power_ops = &a6xx_hwsched_power_ops,
-};
-
-const struct adreno_gpudev adreno_a6xx_gmu_gpudev = {
-	.reg_offsets = a6xx_register_offsets,
-	.probe = a6xx_gmu_device_probe,
-	.start = a6xx_start,
-	.snapshot = a6xx_gmu_snapshot,
-	.init = a6xx_init,
-	.irq_handler = a6xx_irq_handler,
-	.rb_start = a6xx_rb_start,
-	.regulator_enable = a6xx_gmu_sptprac_enable,
-	.regulator_disable = a6xx_gmu_sptprac_disable,
-	.read_throttling_counters = a6xx_read_throttling_counters,
-	.microcode_read = a6xx_microcode_read,
-	.gpu_keepalive = a6xx_gpu_keepalive,
-	.hw_isidle = a6xx_hw_isidle,
-	.iommu_fault_block = a6xx_iommu_fault_block,
-	.reset = a6xx_gmu_restart,
-	.preemption_pre_ibsubmit = a6xx_preemption_pre_ibsubmit,
-	.preemption_post_ibsubmit = a6xx_preemption_post_ibsubmit,
-	.preemption_init = a6xx_preemption_init,
-	.preemption_schedule = a6xx_preemption_schedule,
-	.set_marker = a6xx_set_marker,
-	.preemption_context_init = a6xx_preemption_context_init,
-	.sptprac_is_on = a6xx_gmu_sptprac_is_on,
-	.ccu_invalidate = a6xx_ccu_invalidate,
-#ifdef CONFIG_QCOM_KGSL_CORESIGHT
-	.coresight = {&a6xx_coresight, &a6xx_coresight_cx},
-#endif
-	.read_alwayson = a6xx_read_alwayson,
-	.power_ops = &a6xx_gmu_power_ops,
-};
-
-const struct adreno_gpudev adreno_a6xx_rgmu_gpudev = {
-	.reg_offsets = a6xx_register_offsets,
-	.probe = a6xx_rgmu_device_probe,
-	.start = a6xx_start,
-	.snapshot = a6xx_rgmu_snapshot,
-	.init = a6xx_init,
-	.irq_handler = a6xx_irq_handler,
-	.rb_start = a6xx_rb_start,
-	.read_throttling_counters = a6xx_read_throttling_counters,
-	.microcode_read = a6xx_microcode_read,
-	.gpu_keepalive = a6xx_gpu_keepalive,
-	.hw_isidle = a6xx_hw_isidle,
-	.iommu_fault_block = a6xx_iommu_fault_block,
-	.reset = a6xx_rgmu_restart,
-	.preemption_pre_ibsubmit = a6xx_preemption_pre_ibsubmit,
-	.preemption_post_ibsubmit = a6xx_preemption_post_ibsubmit,
-	.preemption_init = a6xx_preemption_init,
-	.preemption_schedule = a6xx_preemption_schedule,
-	.set_marker = a6xx_set_marker,
-	.preemption_context_init = a6xx_preemption_context_init,
-	.ccu_invalidate = a6xx_ccu_invalidate,
-#ifdef CONFIG_QCOM_KGSL_CORESIGHT
-	.coresight = {&a6xx_coresight, &a6xx_coresight_cx},
-#endif
-	.read_alwayson = a6xx_read_alwayson,
-	.power_ops = &a6xx_rgmu_power_ops,
-};
-
-const struct adreno_gpudev adreno_a619_holi_gpudev = {
-	.reg_offsets = a6xx_register_offsets,
-	.probe = a6xx_probe,
-	.start = a6xx_start,
-	.snapshot = a6xx_snapshot,
-	.init = a6xx_holi_init,
-	.irq_handler = a6xx_irq_handler,
-	.rb_start = a6xx_rb_start,
-	.regulator_enable = a6xx_holi_gmu_sptprac_enable,
-	.regulator_disable = a6xx_holi_gmu_sptprac_disable,
-	.read_throttling_counters = a6xx_read_throttling_counters,
-	.microcode_read = a6xx_microcode_read,
-	.gpu_keepalive = a6xx_gpu_keepalive,
-	.hw_isidle = a619_holi_hw_isidle,
-	.iommu_fault_block = a6xx_iommu_fault_block,
-	.reset = a6xx_reset,
-	.preemption_pre_ibsubmit = a6xx_preemption_pre_ibsubmit,
-	.preemption_post_ibsubmit = a6xx_preemption_post_ibsubmit,
-	.preemption_init = a6xx_preemption_init,
-	.preemption_schedule = a6xx_preemption_schedule,
-	.set_marker = a6xx_set_marker,
-	.preemption_context_init = a6xx_preemption_context_init,
-	.sptprac_is_on = a6xx_holi_gmu_sptprac_is_on,
-	.ccu_invalidate = a6xx_ccu_invalidate,
-#ifdef CONFIG_QCOM_KGSL_CORESIGHT
-	.coresight = {&a6xx_coresight, &a6xx_coresight_cx},
-#endif
-#if IS_ENABLED(CONFIG_COMMON_CLK_QCOM)
-	.clk_set_options = a6xx_clk_set_options,
-#endif
-	.read_alwayson = a6xx_read_alwayson,
-	.power_ops = &adreno_power_operations,
-	.clear_pending_transactions = a6xx_clear_pending_transactions,
-	.deassert_gbif_halt = a6xx_deassert_gbif_halt,
-	.regulator_disable_poll = a619_holi_regulator_disable_poll,
-};
-
-const struct adreno_gpudev adreno_a630_gpudev = {
-	.reg_offsets = a6xx_register_offsets,
-	.probe = a6xx_gmu_device_probe,
-	.start = a6xx_start,
-	.snapshot = a6xx_gmu_snapshot,
-	.init = a6xx_init,
-	.irq_handler = a6xx_irq_handler,
-	.rb_start = a6xx_rb_start,
-	.regulator_enable = a6xx_gmu_sptprac_enable,
-	.regulator_disable = a6xx_gmu_sptprac_disable,
-	.read_throttling_counters = a6xx_read_throttling_counters,
-	.microcode_read = a6xx_microcode_read,
-	.gpu_keepalive = a6xx_gpu_keepalive,
-	.hw_isidle = a6xx_hw_isidle,
-	.iommu_fault_block = a6xx_iommu_fault_block,
-	.reset = a6xx_gmu_restart,
-	.preemption_pre_ibsubmit = a6xx_preemption_pre_ibsubmit,
-	.preemption_post_ibsubmit = a6xx_preemption_post_ibsubmit,
-	.preemption_init = a6xx_preemption_init,
-	.preemption_schedule = a6xx_preemption_schedule,
-	.set_marker = a6xx_set_marker,
-	.preemption_context_init = a6xx_preemption_context_init,
-	.sptprac_is_on = a6xx_gmu_sptprac_is_on,
-	.ccu_invalidate = a6xx_ccu_invalidate,
-#ifdef CONFIG_QCOM_KGSL_CORESIGHT
-	.coresight = {&a6xx_coresight, &a6xx_coresight_cx},
-#endif
-	.read_alwayson = a6xx_read_alwayson,
-	.power_ops = &a630_gmu_power_ops,
 };

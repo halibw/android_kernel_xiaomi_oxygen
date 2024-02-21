@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2002,2007-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #include <linux/slab.h>
@@ -30,6 +31,12 @@ static void kgsl_destroy_pagetable(struct kref *kref)
 	kgsl_mmu_detach_pagetable(pagetable);
 
 	kgsl_schedule_work(&pagetable->destroy_ws);
+}
+
+static inline void kgsl_put_pagetable(struct kgsl_pagetable *pagetable)
+{
+	if (pagetable)
+		kref_put(&pagetable->refcount, kgsl_destroy_pagetable);
 }
 
 struct kgsl_pagetable *
@@ -80,7 +87,7 @@ sysfs_show_entries(struct kobject *kobj,
 		ret += scnprintf(buf, PAGE_SIZE, "%d\n", val);
 	}
 
-	kref_put(&pt->refcount, kgsl_destroy_pagetable);
+	kgsl_put_pagetable(pt);
 	return ret;
 }
 
@@ -100,7 +107,7 @@ sysfs_show_mapped(struct kobject *kobj,
 		ret += scnprintf(buf, PAGE_SIZE, "%llu\n", val);
 	}
 
-	kref_put(&pt->refcount, kgsl_destroy_pagetable);
+	kgsl_put_pagetable(pt);
 	return ret;
 }
 
@@ -120,7 +127,7 @@ sysfs_show_max_mapped(struct kobject *kobj,
 		ret += scnprintf(buf, PAGE_SIZE, "%llu\n", val);
 	}
 
-	kref_put(&pt->refcount, kgsl_destroy_pagetable);
+	kgsl_put_pagetable(pt);
 	return ret;
 }
 
@@ -189,23 +196,6 @@ err:
 	return ret;
 }
 
-#ifdef CONFIG_TRACE_GPU_MEM
-static void kgsl_mmu_trace_gpu_mem_pagetable(struct kgsl_pagetable *pagetable)
-{
-	if (pagetable->name == KGSL_MMU_GLOBAL_PT ||
-		pagetable->name == KGSL_MMU_GLOBAL_LPAC_PT ||
-		pagetable->name == KGSL_MMU_SECURE_PT)
-		return;
-
-	trace_gpu_mem_total(0, pagetable->name,
-			(u64)atomic_long_read(&pagetable->stats.mapped));
-}
-#else
-static void kgsl_mmu_trace_gpu_mem_pagetable(struct kgsl_pagetable *pagetable)
-{
-}
-#endif
-
 void
 kgsl_mmu_detach_pagetable(struct kgsl_pagetable *pagetable)
 {
@@ -237,6 +227,7 @@ struct kgsl_pagetable *kgsl_mmu_get_pt_from_ptname(struct kgsl_mmu *mmu,
 	return NULL;
 
 }
+EXPORT_SYMBOL(kgsl_mmu_get_pt_from_ptname);
 
 unsigned int
 kgsl_mmu_log_fault_addr(struct kgsl_mmu *mmu, u64 pt_base,
@@ -264,6 +255,18 @@ kgsl_mmu_log_fault_addr(struct kgsl_mmu *mmu, u64 pt_base,
 
 	return ret;
 }
+EXPORT_SYMBOL(kgsl_mmu_log_fault_addr);
+
+int kgsl_mmu_init(struct kgsl_device *device)
+{
+	struct kgsl_mmu *mmu = &device->mmu;
+
+	if (MMU_OP_VALID(mmu, mmu_init))
+		return mmu->mmu_ops->mmu_init(mmu);
+
+	return 0;
+}
+EXPORT_SYMBOL(kgsl_mmu_init);
 
 int kgsl_mmu_start(struct kgsl_device *device)
 {
@@ -274,6 +277,7 @@ int kgsl_mmu_start(struct kgsl_device *device)
 
 	return 0;
 }
+EXPORT_SYMBOL(kgsl_mmu_start);
 
 struct kgsl_pagetable *
 kgsl_mmu_createpagetableobject(struct kgsl_mmu *mmu, unsigned int name)
@@ -318,9 +322,9 @@ kgsl_mmu_createpagetableobject(struct kgsl_mmu *mmu, unsigned int name)
 
 void kgsl_mmu_putpagetable(struct kgsl_pagetable *pagetable)
 {
-	if (!IS_ERR_OR_NULL(pagetable))
-		kref_put(&pagetable->refcount, kgsl_destroy_pagetable);
+	kgsl_put_pagetable(pagetable);
 }
+EXPORT_SYMBOL(kgsl_mmu_putpagetable);
 
 /**
  * kgsl_mmu_find_svm_region() - Find a empty spot in the SVM region
@@ -369,20 +373,23 @@ kgsl_mmu_get_gpuaddr(struct kgsl_pagetable *pagetable,
 
 	return -ENOMEM;
 }
+EXPORT_SYMBOL(kgsl_mmu_get_gpuaddr);
 
 int
 kgsl_mmu_map(struct kgsl_pagetable *pagetable,
 				struct kgsl_memdesc *memdesc)
 {
 	int size;
-	struct kgsl_device *device = KGSL_MMU_DEVICE(pagetable->mmu);
 
 	if (!memdesc->gpuaddr)
 		return -EINVAL;
-	/* Only global mappings should be mapped multiple times */
-	if (!kgsl_memdesc_is_global(memdesc) &&
-			(KGSL_MEMDESC_MAPPED & memdesc->priv))
-		return -EINVAL;
+	if (!(memdesc->flags & (KGSL_MEMFLAGS_SPARSE_VIRT |
+					KGSL_MEMFLAGS_SPARSE_PHYS))) {
+		/* Only global mappings should be mapped multiple times */
+		if (!kgsl_memdesc_is_global(memdesc) &&
+				(KGSL_MEMDESC_MAPPED & memdesc->priv))
+			return -EINVAL;
+	}
 
 	size = kgsl_memdesc_footprint(memdesc);
 
@@ -396,18 +403,14 @@ kgsl_mmu_map(struct kgsl_pagetable *pagetable,
 		atomic_inc(&pagetable->stats.entries);
 		KGSL_STATS_ADD(size, &pagetable->stats.mapped,
 				&pagetable->stats.max_mapped);
-		kgsl_mmu_trace_gpu_mem_pagetable(pagetable);
 
-		if (!kgsl_memdesc_is_global(memdesc)
-				&& !(memdesc->flags & KGSL_MEMFLAGS_USERMEM_ION)) {
-			kgsl_trace_gpu_mem_total(device, size);
-		}
-
+		/* This is needed for non-sparse mappings */
 		memdesc->priv |= KGSL_MEMDESC_MAPPED;
 	}
 
 	return 0;
 }
+EXPORT_SYMBOL(kgsl_mmu_map);
 
 /**
  * kgsl_mmu_put_gpuaddr() - Remove a GPU address from a pagetable
@@ -422,7 +425,9 @@ void kgsl_mmu_put_gpuaddr(struct kgsl_memdesc *memdesc)
 	if (memdesc->size == 0 || memdesc->gpuaddr == 0)
 		return;
 
-	if (!kgsl_memdesc_is_global(memdesc) && (KGSL_MEMDESC_MAPPED & memdesc->priv))
+	if (!kgsl_memdesc_is_global(memdesc) &&
+			!kgsl_memdesc_is_reclaimed(memdesc) &&
+			(KGSL_MEMDESC_MAPPED & memdesc->priv))
 		unmap_fail = kgsl_mmu_unmap(pagetable, memdesc);
 
 	/*
@@ -435,16 +440,17 @@ void kgsl_mmu_put_gpuaddr(struct kgsl_memdesc *memdesc)
 
 	memdesc->pagetable = NULL;
 
-
 	/*
 	 * If SVM tries to take a GPU address it will lose the race until the
 	 * gpuaddr returns to zero so we shouldn't need to worry about taking a
 	 * lock here
 	 */
+
 	if (!kgsl_memdesc_is_global(memdesc))
 		memdesc->gpuaddr = 0;
 
 }
+EXPORT_SYMBOL(kgsl_mmu_put_gpuaddr);
 
 /**
  * kgsl_mmu_svm_range() - Return the range for SVM (if applicable)
@@ -462,20 +468,23 @@ int kgsl_mmu_svm_range(struct kgsl_pagetable *pagetable,
 
 	return -ENODEV;
 }
+EXPORT_SYMBOL(kgsl_mmu_svm_range);
 
 int
 kgsl_mmu_unmap(struct kgsl_pagetable *pagetable,
 		struct kgsl_memdesc *memdesc)
 {
 	int ret = 0;
-	struct kgsl_device *device = KGSL_MMU_DEVICE(pagetable->mmu);
 
 	if (memdesc->size == 0)
 		return -EINVAL;
 
-	/* Only global mappings should be mapped multiple times */
-	if (!(KGSL_MEMDESC_MAPPED & memdesc->priv))
-		return -EINVAL;
+	if (!(memdesc->flags & (KGSL_MEMFLAGS_SPARSE_VIRT |
+					KGSL_MEMFLAGS_SPARSE_PHYS))) {
+		/* Only global mappings should be mapped multiple times */
+		if (!(KGSL_MEMDESC_MAPPED & memdesc->priv))
+			return -EINVAL;
+	}
 
 	if (PT_OP_VALID(pagetable, mmu_unmap)) {
 		uint64_t size;
@@ -486,26 +495,95 @@ kgsl_mmu_unmap(struct kgsl_pagetable *pagetable,
 
 		atomic_dec(&pagetable->stats.entries);
 		atomic_long_sub(size, &pagetable->stats.mapped);
-		kgsl_mmu_trace_gpu_mem_pagetable(pagetable);
 
-		if (!kgsl_memdesc_is_global(memdesc)) {
+		if (!kgsl_memdesc_is_global(memdesc))
 			memdesc->priv &= ~KGSL_MEMDESC_MAPPED;
-			if (!(memdesc->flags & KGSL_MEMFLAGS_USERMEM_ION))
-				kgsl_trace_gpu_mem_total(device, -(size));
-		}
 	}
 
 	return ret;
 }
+EXPORT_SYMBOL(kgsl_mmu_unmap);
 
-void kgsl_mmu_map_global(struct kgsl_device *device,
-		struct kgsl_memdesc *memdesc, u32 padding)
+int kgsl_mmu_map_offset(struct kgsl_pagetable *pagetable,
+			uint64_t virtaddr, uint64_t virtoffset,
+			struct kgsl_memdesc *memdesc, uint64_t physoffset,
+			uint64_t size, uint64_t flags)
 {
-	struct kgsl_mmu *mmu = &(device->mmu);
+	if (PT_OP_VALID(pagetable, mmu_map_offset)) {
+		int ret;
 
-	if (MMU_OP_VALID(mmu, mmu_map_global))
-		mmu->mmu_ops->mmu_map_global(mmu, memdesc, padding);
+		ret = pagetable->pt_ops->mmu_map_offset(pagetable, virtaddr,
+				virtoffset, memdesc, physoffset, size, flags);
+		if (ret)
+			return ret;
+
+		atomic_inc(&pagetable->stats.entries);
+		KGSL_STATS_ADD(size, &pagetable->stats.mapped,
+				&pagetable->stats.max_mapped);
+	}
+
+	return 0;
 }
+EXPORT_SYMBOL(kgsl_mmu_map_offset);
+
+int kgsl_mmu_unmap_offset(struct kgsl_pagetable *pagetable,
+		struct kgsl_memdesc *memdesc, uint64_t addr, uint64_t offset,
+		uint64_t size)
+{
+	if (PT_OP_VALID(pagetable, mmu_unmap_offset)) {
+		int ret;
+
+		ret = pagetable->pt_ops->mmu_unmap_offset(pagetable, memdesc,
+				addr, offset, size);
+		if (ret)
+			return ret;
+
+		atomic_dec(&pagetable->stats.entries);
+		atomic_long_sub(size, &pagetable->stats.mapped);
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL(kgsl_mmu_unmap_offset);
+
+int kgsl_mmu_sparse_dummy_map(struct kgsl_pagetable *pagetable,
+		struct kgsl_memdesc *memdesc, uint64_t offset, uint64_t size)
+{
+	if (PT_OP_VALID(pagetable, mmu_sparse_dummy_map)) {
+		int ret;
+
+		ret = pagetable->pt_ops->mmu_sparse_dummy_map(pagetable,
+				memdesc, offset, size);
+		if (ret)
+			return ret;
+
+		atomic_dec(&pagetable->stats.entries);
+		atomic_long_sub(size, &pagetable->stats.mapped);
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL(kgsl_mmu_sparse_dummy_map);
+
+void kgsl_mmu_remove_global(struct kgsl_device *device,
+		struct kgsl_memdesc *memdesc)
+{
+	struct kgsl_mmu *mmu = &device->mmu;
+
+	if (MMU_OP_VALID(mmu, mmu_remove_global))
+		mmu->mmu_ops->mmu_remove_global(mmu, memdesc);
+}
+EXPORT_SYMBOL(kgsl_mmu_remove_global);
+
+void kgsl_mmu_add_global(struct kgsl_device *device,
+		struct kgsl_memdesc *memdesc, const char *name)
+{
+	struct kgsl_mmu *mmu = &device->mmu;
+
+	if (MMU_OP_VALID(mmu, mmu_add_global))
+		mmu->mmu_ops->mmu_add_global(mmu, memdesc, name);
+}
+EXPORT_SYMBOL(kgsl_mmu_add_global);
 
 void kgsl_mmu_close(struct kgsl_device *device)
 {
@@ -514,28 +592,47 @@ void kgsl_mmu_close(struct kgsl_device *device)
 	if (MMU_OP_VALID(mmu, mmu_close))
 		mmu->mmu_ops->mmu_close(mmu);
 }
-
-int kgsl_mmu_pagetable_get_context_bank(struct kgsl_pagetable *pagetable)
-{
-	if (PT_OP_VALID(pagetable, get_context_bank))
-		return pagetable->pt_ops->get_context_bank(pagetable);
-
-	return -ENOENT;
-}
+EXPORT_SYMBOL(kgsl_mmu_close);
 
 enum kgsl_mmutype kgsl_mmu_get_mmutype(struct kgsl_device *device)
 {
 	return device ? device->mmu.type : KGSL_MMU_TYPE_NONE;
 }
+EXPORT_SYMBOL(kgsl_mmu_get_mmutype);
 
 bool kgsl_mmu_gpuaddr_in_range(struct kgsl_pagetable *pagetable,
 		uint64_t gpuaddr, uint64_t size)
 {
 	if (PT_OP_VALID(pagetable, addr_in_range))
-		return pagetable->pt_ops->addr_in_range(pagetable, gpuaddr, size);
+		return pagetable->pt_ops->addr_in_range(pagetable,
+			 gpuaddr, size);
 
 	return false;
 }
+EXPORT_SYMBOL(kgsl_mmu_gpuaddr_in_range);
+
+struct kgsl_memdesc *kgsl_mmu_get_qdss_global_entry(struct kgsl_device *device)
+{
+	struct kgsl_mmu *mmu = &device->mmu;
+
+	if (MMU_OP_VALID(mmu, mmu_get_qdss_global_entry))
+		return mmu->mmu_ops->mmu_get_qdss_global_entry();
+
+	return NULL;
+}
+EXPORT_SYMBOL(kgsl_mmu_get_qdss_global_entry);
+
+struct kgsl_memdesc *kgsl_mmu_get_qtimer_global_entry(
+		struct kgsl_device *device)
+{
+	struct kgsl_mmu *mmu = &device->mmu;
+
+	if (MMU_OP_VALID(mmu, mmu_get_qtimer_global_entry))
+		return mmu->mmu_ops->mmu_get_qtimer_global_entry();
+
+	return NULL;
+}
+EXPORT_SYMBOL(kgsl_mmu_get_qtimer_global_entry);
 
 /*
  * NOMMU definitions - NOMMU really just means that the MMU is kept in pass
@@ -566,25 +663,29 @@ static int nommu_get_gpuaddr(struct kgsl_pagetable *pagetable,
 	return -ENOMEM;
 }
 
-static const struct kgsl_mmu_pt_ops nommu_pt_ops = {
+static struct kgsl_mmu_pt_ops nommu_pt_ops = {
 	.get_gpuaddr = nommu_get_gpuaddr,
 	.addr_in_range = nommu_gpuaddr_in_range,
 };
 
+static void nommu_add_global(struct kgsl_mmu *mmu,
+		struct kgsl_memdesc *memdesc, const char *name)
+{
+	memdesc->gpuaddr = (uint64_t) sg_phys(memdesc->sgt->sgl);
+}
+
+static void nommu_remove_global(struct kgsl_mmu *mmu,
+		struct kgsl_memdesc *memdesc)
+{
+	memdesc->gpuaddr = 0;
+}
+
 static int nommu_init_pt(struct kgsl_mmu *mmu, struct kgsl_pagetable *pt)
 {
-	struct kgsl_device *device = KGSL_MMU_DEVICE(mmu);
-	struct kgsl_global_memdesc *md;
-
 	if (pt == NULL)
 		return -EINVAL;
 
 	pt->pt_ops = &nommu_pt_ops;
-
-	list_for_each_entry(md, &device->globals, node)
-		md->memdesc.gpuaddr =
-			(uint64_t) sg_phys(md->memdesc.sgt->sgl);
-
 	return 0;
 }
 
@@ -602,28 +703,59 @@ static struct kgsl_pagetable *nommu_getpagetable(struct kgsl_mmu *mmu,
 	return pagetable;
 }
 
+static int nommu_init(struct kgsl_mmu *mmu)
+{
+	mmu->features |= KGSL_MMU_GLOBAL_PAGETABLE;
+	set_bit(KGSL_MMU_STARTED, &mmu->flags);
+	return 0;
+}
+
+static int nommu_probe(struct kgsl_device *device)
+{
+	/* NOMMU always exists */
+	return 0;
+}
+
 static struct kgsl_mmu_ops kgsl_nommu_ops = {
+	.mmu_init = nommu_init,
+	.mmu_add_global = nommu_add_global,
+	.mmu_remove_global = nommu_remove_global,
 	.mmu_init_pt = nommu_init_pt,
 	.mmu_getpagetable = nommu_getpagetable,
+	.probe = nommu_probe,
+};
+
+static struct {
+	const char *name;
+	unsigned int type;
+	struct kgsl_mmu_ops *ops;
+} kgsl_mmu_subtypes[] = {
+#ifdef CONFIG_QCOM_KGSL_IOMMU
+	{ "iommu", KGSL_MMU_TYPE_IOMMU, &kgsl_iommu_ops },
+#endif
+	{ "nommu", KGSL_MMU_TYPE_NONE, &kgsl_nommu_ops },
 };
 
 int kgsl_mmu_probe(struct kgsl_device *device)
 {
 	struct kgsl_mmu *mmu = &device->mmu;
-	int ret;
+	int ret, i;
 
-	/*
-	 * Try to probe for the IOMMU and if it doesn't exist for some reason
-	 * go for the NOMMU option instead
-	 */
-	ret = kgsl_iommu_probe(device);
-	if (!ret || ret == -EPROBE_DEFER)
-		return ret;
+	for (i = 0; i < ARRAY_SIZE(kgsl_mmu_subtypes); i++) {
+		ret = kgsl_mmu_subtypes[i].ops->probe(device);
 
-	/* set up for NOMMU */
-	set_bit(KGSL_MMU_GLOBAL_PAGETABLE, &mmu->features);
+		if (ret == 0) {
+			mmu->type = kgsl_mmu_subtypes[i].type;
+			mmu->mmu_ops = kgsl_mmu_subtypes[i].ops;
 
-	mmu->mmu_ops = &kgsl_nommu_ops;
-	mmu->type = KGSL_MMU_TYPE_NONE;
-	return 0;
+			if (MMU_OP_VALID(mmu, mmu_init))
+				return mmu->mmu_ops->mmu_init(mmu);
+
+			return 0;
+		}
+	}
+
+	dev_err(device->dev, "mmu: couldn't detect any known MMU types\n");
+	return -ENODEV;
 }
+EXPORT_SYMBOL(kgsl_mmu_probe);

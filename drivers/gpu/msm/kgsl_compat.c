@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2013-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2013-2019, 2021, The Linux Foundation. All rights reserved.
  */
 
 #include "kgsl_device.h"
@@ -154,7 +154,7 @@ kgsl_ioctl_gpumem_sync_cache_bulk_compat(struct kgsl_device_private *dev_priv,
 	struct kgsl_gpumem_sync_cache_bulk_compat *param32 = data;
 	struct kgsl_gpumem_sync_cache_bulk param;
 
-	param.id_list = compat_ptr(param32->id_list);
+	param.id_list = to_user_ptr(param32->id_list);
 	param.count = param32->count;
 	param.op = param32->op;
 
@@ -339,19 +339,19 @@ static const struct kgsl_ioctl kgsl_compat_ioctl_funcs[] = {
 	KGSL_IOCTL_FUNC(IOCTL_KGSL_GPU_COMMAND,
 			kgsl_ioctl_gpu_command),
 	KGSL_IOCTL_FUNC(IOCTL_KGSL_GPUOBJ_SET_INFO,
-			NULL),
+			kgsl_ioctl_gpuobj_set_info),
 	KGSL_IOCTL_FUNC(IOCTL_KGSL_SPARSE_PHYS_ALLOC,
-			NULL),
+			kgsl_ioctl_sparse_phys_alloc),
 	KGSL_IOCTL_FUNC(IOCTL_KGSL_SPARSE_PHYS_FREE,
-			NULL),
+			kgsl_ioctl_sparse_phys_free),
 	KGSL_IOCTL_FUNC(IOCTL_KGSL_SPARSE_VIRT_ALLOC,
-			NULL),
+			kgsl_ioctl_sparse_virt_alloc),
 	KGSL_IOCTL_FUNC(IOCTL_KGSL_SPARSE_VIRT_FREE,
-			NULL),
+			kgsl_ioctl_sparse_virt_free),
 	KGSL_IOCTL_FUNC(IOCTL_KGSL_SPARSE_BIND,
-			NULL),
+			kgsl_ioctl_sparse_bind),
 	KGSL_IOCTL_FUNC(IOCTL_KGSL_GPU_SPARSE_COMMAND,
-			NULL),
+			kgsl_ioctl_gpu_sparse_command),
 	KGSL_IOCTL_FUNC(IOCTL_KGSL_GPU_AUX_COMMAND,
 			kgsl_ioctl_gpu_aux_command),
 	KGSL_IOCTL_FUNC(IOCTL_KGSL_TIMELINE_CREATE,

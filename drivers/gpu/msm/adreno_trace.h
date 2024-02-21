@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Copyright (c) 2013-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2013-2019, The Linux Foundation. All rights reserved.
  */
 
 #if !defined(_ADRENO_TRACE_H) || defined(TRACE_HEADER_MULTI_READ)
@@ -16,16 +16,6 @@
 #include <linux/tracepoint.h>
 #include "adreno_a3xx.h"
 #include "adreno_a5xx.h"
-
-#define ADRENO_FT_TYPES \
-	{ BIT(KGSL_FT_OFF), "off" }, \
-	{ BIT(KGSL_FT_REPLAY), "replay" }, \
-	{ BIT(KGSL_FT_SKIPIB), "skipib" }, \
-	{ BIT(KGSL_FT_SKIPFRAME), "skipframe" }, \
-	{ BIT(KGSL_FT_DISABLE), "disable" }, \
-	{ BIT(KGSL_FT_TEMP_DISABLE), "temp" }, \
-	{ BIT(KGSL_FT_THROTTLE), "throttle"}, \
-	{ BIT(KGSL_FT_SKIPCMD), "skipcmd" }
 
 TRACE_EVENT(adreno_cmdbatch_queued,
 	TP_PROTO(struct kgsl_drawobj *drawobj, unsigned int queued),
@@ -54,10 +44,10 @@ TRACE_EVENT(adreno_cmdbatch_queued,
 );
 
 TRACE_EVENT(adreno_cmdbatch_submitted,
-	TP_PROTO(struct kgsl_drawobj *drawobj, struct submission_info *info,
-		uint64_t ticks, unsigned long secs, unsigned long usecs,
-		int q_inflight),
-	TP_ARGS(drawobj, info, ticks, secs, usecs, q_inflight),
+	TP_PROTO(struct kgsl_drawobj *drawobj, int inflight, uint64_t ticks,
+		unsigned long secs, unsigned long usecs,
+		struct adreno_ringbuffer *rb, unsigned int rptr),
+	TP_ARGS(drawobj, inflight, ticks, secs, usecs, rb, rptr),
 	TP_STRUCT__entry(
 		__field(unsigned int, id)
 		__field(unsigned int, timestamp)
@@ -71,40 +61,39 @@ TRACE_EVENT(adreno_cmdbatch_submitted,
 		__field(unsigned int, rptr)
 		__field(unsigned int, wptr)
 		__field(int, q_inflight)
-		__field(int, dispatch_queue)
 	),
 	TP_fast_assign(
 		__entry->id = drawobj->context->id;
 		__entry->timestamp = drawobj->timestamp;
-		__entry->inflight = info->inflight;
+		__entry->inflight = inflight;
 		__entry->flags = drawobj->flags;
 		__entry->ticks = ticks;
 		__entry->secs = secs;
 		__entry->usecs = usecs;
 		__entry->prio = drawobj->context->priority;
-		__entry->rb_id = info->rb_id;
-		__entry->rptr = info->rptr;
-		__entry->wptr = info->wptr;
-		__entry->q_inflight = q_inflight;
-		__entry->dispatch_queue = info->gmu_dispatch_queue;
+		__entry->rb_id = rb->id;
+		__entry->rptr = rptr;
+		__entry->wptr = rb->wptr;
+		__entry->q_inflight = rb->dispatch_q.inflight;
 	),
 	TP_printk(
-		"ctx=%u ctx_prio=%d ts=%u inflight=%d flags=%s ticks=%lld time=%lu.%0lu rb_id=%d r/w=%x/%x, q_inflight=%d dq_id=%d",
+		"ctx=%u ctx_prio=%d ts=%u inflight=%d flags=%s ticks=%lld time=%lu.%0lu rb_id=%d r/w=%x/%x, q_inflight=%d",
 			__entry->id, __entry->prio, __entry->timestamp,
 			__entry->inflight,
 			__entry->flags ? __print_flags(__entry->flags, "|",
 				KGSL_DRAWOBJ_FLAGS) : "none",
 			__entry->ticks, __entry->secs, __entry->usecs,
 			__entry->rb_id, __entry->rptr, __entry->wptr,
-			__entry->q_inflight, __entry->dispatch_queue
+			__entry->q_inflight
 	)
 );
 
 TRACE_EVENT(adreno_cmdbatch_retired,
-		TP_PROTO(struct kgsl_context *context, struct retire_info *info,
-			unsigned int flags, int q_inflight,
-			unsigned long fault_recovery),
-	TP_ARGS(context, info, flags, q_inflight, fault_recovery),
+	TP_PROTO(struct kgsl_drawobj *drawobj, int inflight,
+		uint64_t start, uint64_t retire,
+		struct adreno_ringbuffer *rb, unsigned int rptr,
+		unsigned long fault_recovery),
+	TP_ARGS(drawobj, inflight, start, retire, rb, rptr, fault_recovery),
 	TP_STRUCT__entry(
 		__field(unsigned int, id)
 		__field(unsigned int, timestamp)
@@ -119,85 +108,41 @@ TRACE_EVENT(adreno_cmdbatch_retired,
 		__field(unsigned int, wptr)
 		__field(int, q_inflight)
 		__field(unsigned long, fault_recovery)
-		__field(unsigned int, dispatch_queue)
-		__field(uint64_t, submitted_to_rb)
-		__field(uint64_t, retired_on_gmu)
-		),
+	),
 	TP_fast_assign(
-		__entry->id = context->id;
-		__entry->timestamp = info->timestamp;
-		__entry->inflight = info->inflight;
+		__entry->id = drawobj->context->id;
+		__entry->timestamp = drawobj->timestamp;
+		__entry->inflight = inflight;
 		__entry->recovery = fault_recovery;
-		__entry->flags = flags;
-		__entry->start = info->sop;
-		__entry->retire = info->eop;
-		__entry->prio = context->priority;
-		__entry->rb_id = info->rb_id;
-		__entry->rptr = info->rptr;
-		__entry->wptr = info->wptr;
-		__entry->q_inflight = q_inflight;
-		__entry->dispatch_queue = info->gmu_dispatch_queue;
-		__entry->submitted_to_rb = info->submitted_to_rb;
-		__entry->retired_on_gmu = info->retired_on_gmu;
-		),
-
+		__entry->flags = drawobj->flags;
+		__entry->start = start;
+		__entry->retire = retire;
+		__entry->prio = drawobj->context->priority;
+		__entry->rb_id = rb->id;
+		__entry->rptr = rptr;
+		__entry->wptr = rb->wptr;
+		__entry->q_inflight = rb->dispatch_q.inflight;
+	),
 	TP_printk(
-		"ctx=%u ctx_prio=%d ts=%u inflight=%d recovery=%s flags=%s start=%llu retire=%llu rb_id=%d, r/w=%x/%x, q_inflight=%d, dq_id=%u, submitted_to_rb=%llu retired_on_gmu=%llu",
+		"ctx=%u ctx_prio=%d ts=%u inflight=%d recovery=%s flags=%s start=%lld retire=%lld rb_id=%d, r/w=%x/%x, q_inflight=%d",
 			__entry->id, __entry->prio, __entry->timestamp,
 			__entry->inflight,
 			__entry->recovery ?
-				__print_flags(__entry->fault_recovery, "|",
+				__print_flags(__entry->recovery, "|",
 				ADRENO_FT_TYPES) : "none",
 			__entry->flags ? __print_flags(__entry->flags, "|",
 				KGSL_DRAWOBJ_FLAGS) : "none",
 			__entry->start,
 			__entry->retire,
 			__entry->rb_id, __entry->rptr, __entry->wptr,
-			__entry->q_inflight,
-			__entry->dispatch_queue,
-			__entry->submitted_to_rb, __entry->retired_on_gmu
-	 )
-);
-
-TRACE_EVENT(gmu_ao_sync,
-	TP_PROTO(u64 ticks),
-	TP_ARGS(ticks),
-	TP_STRUCT__entry(
-		__field(u64, ticks)
-	),
-	TP_fast_assign(
-		__entry->ticks = ticks;
-	),
-	TP_printk(
-		"ticks=%llu", __entry->ticks
-	)
-);
-
-TRACE_EVENT(gmu_event,
-	TP_PROTO(u32 *event_info),
-	TP_ARGS(event_info),
-	TP_STRUCT__entry(
-		__field(u32, event)
-		__field(u32, ticks)
-		__field(u32, data1)
-		__field(u32, data2)
-	),
-	TP_fast_assign(
-		__entry->event = event_info[0];
-		__entry->ticks = event_info[1];
-		__entry->data1 = event_info[2];
-		__entry->data2 = event_info[3];
-	),
-	TP_printk(
-		"event=%08u ticks=%08u data1=%08x data2=%08x",
-		__entry->event, __entry->ticks, __entry->data1, __entry->data2
+			__entry->q_inflight
 	)
 );
 
 TRACE_EVENT(adreno_cmdbatch_sync,
-	TP_PROTO(unsigned int ctx_id, unsigned int ctx_prio,
-		unsigned int timestamp,	uint64_t ticks),
-	TP_ARGS(ctx_id, ctx_prio, timestamp, ticks),
+	TP_PROTO(struct adreno_context *drawctxt,
+		uint64_t ticks),
+	TP_ARGS(drawctxt, ticks),
 	TP_STRUCT__entry(
 		__field(unsigned int, id)
 		__field(unsigned int, timestamp)
@@ -205,10 +150,10 @@ TRACE_EVENT(adreno_cmdbatch_sync,
 		__field(int, prio)
 	),
 	TP_fast_assign(
-		__entry->id = ctx_id;
-		__entry->timestamp = timestamp;
+		__entry->id = drawctxt->base.id;
+		__entry->timestamp = drawctxt->timestamp;
 		__entry->ticks = ticks;
-		__entry->prio = ctx_prio;
+		__entry->prio = drawctxt->base.priority;
 	),
 	TP_printk(
 		"ctx=%u ctx_prio=%d ts=%u ticks=%lld",
@@ -438,38 +383,7 @@ TRACE_EVENT(kgsl_a3xx_irq_status,
 		"d_name=%s status=%s",
 		__get_str(device_name),
 		__entry->status ? __print_flags(__entry->status, "|",
-			{ BIT(A3XX_INT_RBBM_GPU_IDLE), "RBBM_GPU_IDLE" },
-			{ BIT(A3XX_INT_RBBM_AHB_ERROR), "RBBM_AHB_ERR" },
-			{ BIT(A3XX_INT_RBBM_REG_TIMEOUT), "RBBM_REG_TIMEOUT" },
-			{ BIT(A3XX_INT_RBBM_ME_MS_TIMEOUT),
-				"RBBM_ME_MS_TIMEOUT" },
-			{ BIT(A3XX_INT_RBBM_PFP_MS_TIMEOUT),
-				"RBBM_PFP_MS_TIMEOUT" },
-			{ BIT(A3XX_INT_RBBM_ATB_BUS_OVERFLOW),
-				"RBBM_ATB_BUS_OVERFLOW" },
-			{ BIT(A3XX_INT_VFD_ERROR), "RBBM_VFD_ERROR" },
-			{ BIT(A3XX_INT_CP_SW_INT), "CP_SW" },
-			{ BIT(A3XX_INT_CP_T0_PACKET_IN_IB),
-				"CP_T0_PACKET_IN_IB" },
-			{ BIT(A3XX_INT_CP_OPCODE_ERROR), "CP_OPCODE_ERROR" },
-			{ BIT(A3XX_INT_CP_RESERVED_BIT_ERROR),
-				"CP_RESERVED_BIT_ERROR" },
-			{ BIT(A3XX_INT_CP_HW_FAULT), "CP_HW_FAULT" },
-			{ BIT(A3XX_INT_CP_DMA), "CP_DMA" },
-			{ BIT(A3XX_INT_CP_IB2_INT), "CP_IB2_INT" },
-			{ BIT(A3XX_INT_CP_IB1_INT), "CP_IB1_INT" },
-			{ BIT(A3XX_INT_CP_RB_INT), "CP_RB_INT" },
-			{ BIT(A3XX_INT_CP_REG_PROTECT_FAULT),
-				"CP_REG_PROTECT_FAULT" },
-			{ BIT(A3XX_INT_CP_RB_DONE_TS), "CP_RB_DONE_TS" },
-			{ BIT(A3XX_INT_CP_VS_DONE_TS), "CP_VS_DONE_TS" },
-			{ BIT(A3XX_INT_CP_PS_DONE_TS), "CP_PS_DONE_TS" },
-			{ BIT(A3XX_INT_CACHE_FLUSH_TS), "CACHE_FLUSH_TS" },
-			{ BIT(A3XX_INT_CP_AHB_ERROR_HALT),
-				"CP_AHB_ERROR_HALT" },
-			{ BIT(A3XX_INT_MISC_HANG_DETECT), "MISC_HANG_DETECT" },
-			{ BIT(A3XX_INT_UCHE_OOB_ACCESS), "UCHE_OOB_ACCESS" })
-			: "None"
+			A3XX_IRQ_FLAGS) : "None"
 	)
 );
 
@@ -496,50 +410,7 @@ TRACE_EVENT(kgsl_a5xx_irq_status,
 		"d_name=%s status=%s",
 		__get_str(device_name),
 		__entry->status ? __print_flags(__entry->status, "|",
-			{ BIT(A5XX_INT_RBBM_GPU_IDLE), "RBBM_GPU_IDLE" },
-			{ BIT(A5XX_INT_RBBM_AHB_ERROR), "RBBM_AHB_ERR" },
-			{ BIT(A5XX_INT_RBBM_TRANSFER_TIMEOUT),
-				"RBBM_TRANSFER_TIMEOUT" },
-			{ BIT(A5XX_INT_RBBM_ME_MS_TIMEOUT),
-				"RBBM_ME_MS_TIMEOUT" },
-			{ BIT(A5XX_INT_RBBM_PFP_MS_TIMEOUT),
-				"RBBM_PFP_MS_TIMEOUT" },
-			{ BIT(A5XX_INT_RBBM_ETS_MS_TIMEOUT),
-				"RBBM_ETS_MS_TIMEOUT" },
-			{ BIT(A5XX_INT_RBBM_ATB_ASYNC_OVERFLOW),
-				"RBBM_ATB_ASYNC_OVERFLOW" },
-			{ BIT(A5XX_INT_RBBM_GPC_ERROR), "RBBM_GPC_ERR" },
-			{ BIT(A5XX_INT_CP_SW), "CP_SW" },
-			{ BIT(A5XX_INT_CP_HW_ERROR), "CP_OPCODE_ERROR" },
-			{ BIT(A5XX_INT_CP_CCU_FLUSH_DEPTH_TS),
-				"CP_CCU_FLUSH_DEPTH_TS" },
-			{ BIT(A5XX_INT_CP_CCU_FLUSH_COLOR_TS),
-				"CP_CCU_FLUSH_COLOR_TS" },
-			{ BIT(A5XX_INT_CP_CCU_RESOLVE_TS),
-				"CP_CCU_RESOLVE_TS" },
-			{ BIT(A5XX_INT_CP_IB2), "CP_IB2_INT" },
-			{ BIT(A5XX_INT_CP_IB1), "CP_IB1_INT" },
-			{ BIT(A5XX_INT_CP_RB), "CP_RB_INT" },
-			{ BIT(A5XX_INT_CP_UNUSED_1), "CP_UNUSED_1" },
-			{ BIT(A5XX_INT_CP_RB_DONE_TS), "CP_RB_DONE_TS" },
-			{ BIT(A5XX_INT_CP_WT_DONE_TS), "CP_WT_DONE_TS" },
-			{ BIT(A5XX_INT_UNKNOWN_1), "UNKNOWN_1" },
-			{ BIT(A5XX_INT_CP_CACHE_FLUSH_TS),
-				"CP_CACHE_FLUSH_TS" },
-			{ BIT(A5XX_INT_UNUSED_2), "UNUSED_2" },
-			{ BIT(A5XX_INT_RBBM_ATB_BUS_OVERFLOW),
-				"RBBM_ATB_BUS_OVERFLOW" },
-			{ BIT(A5XX_INT_MISC_HANG_DETECT), "MISC_HANG_DETECT" },
-			{ BIT(A5XX_INT_UCHE_OOB_ACCESS), "UCHE_OOB_ACCESS" },
-			{ BIT(A5XX_INT_UCHE_TRAP_INTR), "UCHE_TRAP_INTR" },
-			{ BIT(A5XX_INT_DEBBUS_INTR_0), "DEBBUS_INTR_0" },
-			{ BIT(A5XX_INT_DEBBUS_INTR_1), "DEBBUS_INTR_1" },
-			{ BIT(A5XX_INT_GPMU_VOLTAGE_DROOP),
-				"GPMU_VOLTAGE_DROOP" },
-			{ BIT(A5XX_INT_GPMU_FIRMWARE), "GPMU_FIRMWARE" },
-			{ BIT(A5XX_INT_ISDB_CPU_IRQ), "ISDB_CPU_IRQ" },
-			{ BIT(A5XX_INT_ISDB_UNDER_DEBUG), "ISDB_UNDER_DEBUG" })
-			: "None"
+			A5XX_IRQ_FLAGS) : "None"
 	)
 );
 
@@ -563,8 +434,8 @@ DECLARE_EVENT_CLASS(adreno_hw_preempt_template,
 			__entry->new_rptr = new_rptr;
 			__entry->cur_wptr = cur_rb->wptr;
 			__entry->new_wptr = new_rb->wptr;
-			__entry->cur_rbbase = cur_rb->buffer_desc->gpuaddr;
-			__entry->new_rbbase = new_rb->buffer_desc->gpuaddr;
+			__entry->cur_rbbase = cur_rb->buffer_desc.gpuaddr;
+			__entry->new_rbbase = new_rb->buffer_desc.gpuaddr;
 	),
 	TP_printk(
 	"cur_rb_lvl=%d rptr=%x wptr=%x rbbase=%x new_rb_lvl=%d rptr=%x wptr=%x rbbase=%x",
@@ -618,8 +489,8 @@ TRACE_EVENT(adreno_hw_preempt_comp_to_clear,
 			__entry->cur_wptr = cur_rb->wptr;
 			__entry->new_wptr_end = new_rb->wptr_preempt_end;
 			__entry->new_wptr = new_rb->wptr;
-			__entry->cur_rbbase = cur_rb->buffer_desc->gpuaddr;
-			__entry->new_rbbase = new_rb->buffer_desc->gpuaddr;
+			__entry->cur_rbbase = cur_rb->buffer_desc.gpuaddr;
+			__entry->new_rbbase = new_rb->buffer_desc.gpuaddr;
 	),
 	TP_printk(
 	"cur_rb_lvl=%d rptr=%x wptr=%x rbbase=%x prev_rb_lvl=%d rptr=%x wptr_preempt_end=%x wptr=%x rbbase=%x",
@@ -652,8 +523,8 @@ TRACE_EVENT(adreno_hw_preempt_token_submit,
 			__entry->cur_wptr = cur_rb->wptr;
 			__entry->cur_wptr_end = cur_rb->wptr_preempt_end;
 			__entry->new_wptr = new_rb->wptr;
-			__entry->cur_rbbase = cur_rb->buffer_desc->gpuaddr;
-			__entry->new_rbbase = new_rb->buffer_desc->gpuaddr;
+			__entry->cur_rbbase = cur_rb->buffer_desc.gpuaddr;
+			__entry->new_rbbase = new_rb->buffer_desc.gpuaddr;
 	),
 	TP_printk(
 		"cur_rb_lvl=%d rptr=%x wptr_preempt_end=%x wptr=%x rbbase=%x new_rb_lvl=%d rptr=%x wptr=%x rbbase=%x",

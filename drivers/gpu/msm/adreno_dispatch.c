@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2013-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #include <linux/slab.h>
-#include <linux/sysfs.h>
-#include <soc/qcom/msm_performance.h>
+
 #include "adreno.h"
-#include "adreno_sysfs.h"
 #include "adreno_trace.h"
 #include "kgsl_gmu_core.h"
 #include "kgsl_timeline.h"
@@ -49,9 +48,6 @@ unsigned int adreno_drawobj_timeout = 2000;
 
 /* Interval for reading and comparing fault detection registers */
 static unsigned int _fault_timer_interval = 200;
-
-/* Use a kmem cache to speed up allocations for dispatcher jobs */
-static struct kmem_cache *jobs_cache;
 
 #define DRAWQUEUE_RB(_drawqueue) \
 	((struct adreno_ringbuffer *) \
@@ -178,8 +174,8 @@ static void fault_detect_read(struct adreno_device *adreno_dev)
  */
 static inline bool _isidle(struct adreno_device *adreno_dev)
 {
+	const struct adreno_gpu_core *gpucore = adreno_dev->gpucore;
 	unsigned int reg_rbbm_status;
-	u32 mask;
 
 	if (!kgsl_state_is_awake(KGSL_DEVICE(adreno_dev)))
 		goto ret;
@@ -190,12 +186,7 @@ static inline bool _isidle(struct adreno_device *adreno_dev)
 	/* only check rbbm status to determine if GPU is idle */
 	adreno_readreg(adreno_dev, ADRENO_REG_RBBM_STATUS, &reg_rbbm_status);
 
-	if (adreno_is_a3xx(adreno_dev))
-		mask = 0x7ffffffe;
-	else
-		mask = 0xfffffffe;
-
-	if (reg_rbbm_status & mask)
+	if (reg_rbbm_status & gpucore->busy_mask)
 		return false;
 
 ret:
@@ -274,18 +265,16 @@ static void _retire_timestamp(struct kgsl_drawobj *drawobj)
 	struct kgsl_context *context = drawobj->context;
 	struct adreno_context *drawctxt = ADRENO_CONTEXT(context);
 	struct kgsl_device *device = context->device;
-	struct adreno_ringbuffer *rb = drawctxt->rb;
-	struct retire_info info = {0};
 
 	/*
 	 * Write the start and end timestamp to the memstore to keep the
 	 * accounting sane
 	 */
-	kgsl_sharedmem_writel(device->memstore,
+	kgsl_sharedmem_writel(device, &device->memstore,
 		KGSL_MEMSTORE_OFFSET(context->id, soptimestamp),
 		drawobj->timestamp);
 
-	kgsl_sharedmem_writel(device->memstore,
+	kgsl_sharedmem_writel(device, &device->memstore,
 		KGSL_MEMSTORE_OFFSET(context->id, eoptimestamp),
 		drawobj->timestamp);
 
@@ -294,38 +283,21 @@ static void _retire_timestamp(struct kgsl_drawobj *drawobj)
 	/* Retire pending GPU events for the object */
 	kgsl_process_event_group(device, &context->events);
 
-	info.inflight = -1;
-	info.rb_id = rb->id;
-	info.wptr = rb->wptr;
-	info.timestamp = drawobj->timestamp;
-
-	msm_perf_events_update(MSM_PERF_GFX, MSM_PERF_RETIRED,
-				pid_nr(context->proc_priv->pid),
-				context->id, drawobj->timestamp,
-				!!(drawobj->flags & KGSL_DRAWOBJ_END_OF_FRAME));
-
-	if (drawobj->flags & KGSL_DRAWOBJ_END_OF_FRAME)
-		atomic64_inc(&context->proc_priv->frame_count);
-
 	/*
 	 * For A3xx we still get the rptr from the CP_RB_RPTR instead of
 	 * rptr scratch out address. At this point GPU clocks turned off.
 	 * So avoid reading GPU register directly for A3xx.
 	 */
-	if (adreno_is_a3xx(ADRENO_DEVICE(device))) {
-		trace_adreno_cmdbatch_retired(context, &info,
-			drawobj->flags, rb->dispatch_q.inflight, 0);
-	} else {
-		info.rptr = adreno_get_rptr(rb);
-
-		trace_adreno_cmdbatch_retired(context, &info,
-			drawobj->flags, rb->dispatch_q.inflight, 0);
-	}
-
+	if (adreno_is_a3xx(ADRENO_DEVICE(device)))
+		trace_adreno_cmdbatch_retired(drawobj, -1, 0, 0, drawctxt->rb,
+				0, 0);
+	else
+		trace_adreno_cmdbatch_retired(drawobj, -1, 0, 0, drawctxt->rb,
+			adreno_get_rptr(drawctxt->rb), 0);
 	kgsl_drawobj_destroy(drawobj);
 }
 
-static int _check_context_queue(struct adreno_context *drawctxt, u32 count)
+static int _check_context_queue(struct adreno_context *drawctxt)
 {
 	int ret;
 
@@ -339,7 +311,7 @@ static int _check_context_queue(struct adreno_context *drawctxt, u32 count)
 	if (kgsl_context_invalid(&drawctxt->base))
 		ret = 1;
 	else
-		ret = ((drawctxt->queued + count) < _context_drawqueue_size) ? 1 : 0;
+		ret = drawctxt->queued < _context_drawqueue_size ? 1 : 0;
 
 	spin_unlock(&drawctxt->lock);
 
@@ -364,6 +336,13 @@ static inline void _pop_drawobj(struct adreno_context *drawctxt)
 	drawctxt->drawqueue_head = DRAWQUEUE_NEXT(drawctxt->drawqueue_head,
 		ADRENO_CONTEXT_DRAWQUEUE_SIZE);
 	drawctxt->queued--;
+}
+
+static void _retire_sparseobj(struct kgsl_drawobj_sparse *sparseobj,
+				struct adreno_context *drawctxt)
+{
+	kgsl_sparse_bind(drawctxt->base.proc_priv, sparseobj);
+	_retire_timestamp(DRAWOBJ(sparseobj));
 }
 
 static int dispatch_retire_markerobj(struct kgsl_drawobj *drawobj,
@@ -534,32 +513,26 @@ static inline int adreno_dispatcher_requeue_cmdobj(
  *
  * Add a context to the dispatcher pending list.
  */
-static int dispatcher_queue_context(struct adreno_device *adreno_dev,
+static void  dispatcher_queue_context(struct adreno_device *adreno_dev,
 		struct adreno_context *drawctxt)
 {
 	struct adreno_dispatcher *dispatcher = &adreno_dev->dispatcher;
-	struct adreno_dispatch_job *job;
 
 	/* Refuse to queue a detached context */
 	if (kgsl_context_detached(&drawctxt->base))
-		return 0;
+		return;
 
-	if (!_kgsl_context_get(&drawctxt->base))
-		return 0;
+	spin_lock(&dispatcher->plist_lock);
 
-	/* This function can be called in an atomic context */
-	job = kmem_cache_alloc(jobs_cache, GFP_ATOMIC);
-	if (!job) {
-		kgsl_context_put(&drawctxt->base);
-		return -ENOMEM;
+	if (plist_node_empty(&drawctxt->pending)) {
+		/* Get a reference to the context while it sits on the list */
+		if (_kgsl_context_get(&drawctxt->base)) {
+			trace_dispatch_queue_context(drawctxt);
+			plist_add(&drawctxt->pending, &dispatcher->pending);
+		}
 	}
 
-	job->drawctxt = drawctxt;
-
-	trace_dispatch_queue_context(drawctxt);
-	llist_add(&job->node, &dispatcher->jobs[drawctxt->base.priority]);
-
-	return 0;
+	spin_unlock(&dispatcher->plist_lock);
 }
 
 /**
@@ -574,17 +547,15 @@ static int sendcmd(struct adreno_device *adreno_dev,
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct kgsl_drawobj *drawobj = DRAWOBJ(cmdobj);
-	const struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
+	struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
 	struct adreno_dispatcher *dispatcher = &adreno_dev->dispatcher;
 	struct adreno_context *drawctxt = ADRENO_CONTEXT(drawobj->context);
-	struct kgsl_context *context = drawobj->context;
 	struct adreno_dispatcher_drawqueue *dispatch_q =
 				ADRENO_DRAWOBJ_DISPATCH_DRAWQUEUE(drawobj);
 	struct adreno_submit_time time;
 	uint64_t secs = 0;
 	unsigned long nsecs = 0;
 	int ret;
-	struct submission_info info = {0};
 
 	mutex_lock(&device->mutex);
 	if (adreno_gpu_halt(adreno_dev) != 0) {
@@ -600,7 +571,7 @@ static int sendcmd(struct adreno_device *adreno_dev,
 	if (dispatcher->inflight == 1 &&
 			!test_bit(ADRENO_DISPATCHER_POWER, &dispatcher->priv)) {
 		/* Time to make the donuts.  Turn on the GPU */
-		ret = adreno_active_count_get(adreno_dev);
+		ret = kgsl_active_count_get(device);
 		if (ret) {
 			dispatcher->inflight--;
 			dispatch_q->inflight--;
@@ -651,7 +622,7 @@ static int sendcmd(struct adreno_device *adreno_dev,
 			kgsl_pwrscale_midframe_timer_restart(device);
 
 		} else {
-			adreno_active_count_put(adreno_dev);
+			kgsl_active_count_put(device);
 			clear_bit(ADRENO_DISPATCHER_POWER, &dispatcher->priv);
 		}
 	}
@@ -693,20 +664,9 @@ static int sendcmd(struct adreno_device *adreno_dev,
 		dispatch_q->expires = jiffies +
 			msecs_to_jiffies(adreno_drawobj_timeout);
 
-	info.inflight = (int) dispatcher->inflight;
-	info.rb_id = drawctxt->rb->id;
-	info.rptr = adreno_get_rptr(drawctxt->rb);
-	info.wptr = drawctxt->rb->wptr;
-	info.gmu_dispatch_queue = -1;
-
-	msm_perf_events_update(MSM_PERF_GFX, MSM_PERF_SUBMIT,
-			       pid_nr(context->proc_priv->pid),
-			       context->id, drawobj->timestamp,
-			       !!(drawobj->flags & KGSL_DRAWOBJ_END_OF_FRAME));
-
-	trace_adreno_cmdbatch_submitted(drawobj, &info,
-			time.ticks, (unsigned long) secs, nsecs / 1000,
-			dispatch_q->inflight);
+	trace_adreno_cmdbatch_submitted(drawobj, (int) dispatcher->inflight,
+		time.ticks, (unsigned long) secs, nsecs / 1000, drawctxt->rb,
+		adreno_get_rptr(drawctxt->rb));
 
 	mutex_unlock(&device->mutex);
 
@@ -736,6 +696,76 @@ static int sendcmd(struct adreno_device *adreno_dev,
 	return 0;
 }
 
+
+/*
+ * Retires all sync objs from the sparse context
+ * queue and returns one of the below
+ * a) next sparseobj
+ * b) -EAGAIN for syncobj with syncpoints pending
+ * c) -EINVAL for unexpected drawobj
+ * d) NULL for no sparseobj
+ */
+static struct kgsl_drawobj_sparse *_get_next_sparseobj(
+				struct adreno_context *drawctxt)
+{
+	struct kgsl_drawobj *drawobj;
+	unsigned int i = drawctxt->drawqueue_head;
+	int ret = 0;
+
+	if (drawctxt->drawqueue_head == drawctxt->drawqueue_tail)
+		return NULL;
+
+	for (i = drawctxt->drawqueue_head; i != drawctxt->drawqueue_tail;
+			i = DRAWQUEUE_NEXT(i, ADRENO_CONTEXT_DRAWQUEUE_SIZE)) {
+
+		drawobj = drawctxt->drawqueue[i];
+
+		if (drawobj == NULL)
+			return NULL;
+
+		if (drawobj->type == SYNCOBJ_TYPE)
+			ret = dispatch_retire_syncobj(drawobj, drawctxt);
+		else if (drawobj->type == SPARSEOBJ_TYPE)
+			return SPARSEOBJ(drawobj);
+		else
+			return ERR_PTR(-EINVAL);
+
+		if (ret == -EAGAIN)
+			return ERR_PTR(-EAGAIN);
+
+		continue;
+	}
+
+	return NULL;
+}
+
+static int _process_drawqueue_sparse(
+		struct adreno_context *drawctxt)
+{
+	struct kgsl_drawobj_sparse *sparseobj;
+	int ret = 0;
+	unsigned int i;
+
+	for (i = 0; i < ADRENO_CONTEXT_DRAWQUEUE_SIZE; i++) {
+
+		spin_lock(&drawctxt->lock);
+		sparseobj = _get_next_sparseobj(drawctxt);
+		if (IS_ERR_OR_NULL(sparseobj)) {
+			if (IS_ERR(sparseobj))
+				ret = PTR_ERR(sparseobj);
+			spin_unlock(&drawctxt->lock);
+			return ret;
+		}
+
+		_pop_drawobj(drawctxt);
+		spin_unlock(&drawctxt->lock);
+
+		_retire_sparseobj(sparseobj, drawctxt);
+	}
+
+	return 0;
+}
+
 /**
  * dispatcher_context_sendcmds() - Send commands from a context to the GPU
  * @adreno_dev: Pointer to the adreno device struct
@@ -754,6 +784,9 @@ static int dispatcher_context_sendcmds(struct adreno_device *adreno_dev,
 	int ret = 0;
 	int inflight = _drawqueue_inflight(dispatch_q);
 	unsigned int timestamp;
+
+	if (drawctxt->base.flags & KGSL_CONTEXT_SPARSE)
+		return _process_drawqueue_sparse(drawctxt);
 
 	if (dispatch_q->inflight >= inflight) {
 		spin_lock(&drawctxt->lock);
@@ -829,7 +862,7 @@ static int dispatcher_context_sendcmds(struct adreno_device *adreno_dev,
 	 * or marker commands and we have room in the context queue.
 	 */
 
-	if (_check_context_queue(drawctxt, 0))
+	if (_check_context_queue(drawctxt))
 		wake_up_all(&drawctxt->wq);
 
 	if (!ret)
@@ -837,102 +870,6 @@ static int dispatcher_context_sendcmds(struct adreno_device *adreno_dev,
 
 	/* Return error or the number of commands queued */
 	return ret;
-}
-
-static bool adreno_drawctxt_bad(struct adreno_context *drawctxt)
-{
-	return (kgsl_context_detached(&drawctxt->base) ||
-		kgsl_context_invalid(&drawctxt->base));
-}
-
-static bool adreno_gpu_stopped(struct adreno_device *adreno_dev)
-{
-	return (adreno_gpu_fault(adreno_dev) || adreno_gpu_halt(adreno_dev));
-}
-
-static void dispatcher_handle_jobs_list(struct adreno_device *adreno_dev,
-		int id, unsigned long *map, struct llist_node *list)
-{
-	struct adreno_dispatcher *dispatcher = &adreno_dev->dispatcher;
-	struct adreno_dispatch_job *job, *next;
-
-	if (!list)
-		return;
-
-	/* Reverse the order so the oldest context is considered first */
-	list = llist_reverse_order(list);
-
-	llist_for_each_entry_safe(job, next, list, node) {
-		int ret;
-
-		if (adreno_drawctxt_bad(job->drawctxt)) {
-			kgsl_context_put(&job->drawctxt->base);
-			kmem_cache_free(jobs_cache, job);
-			continue;
-		}
-
-		/*
-		 * Due to the nature of the lockless queue the same context
-		 * might have multiple jobs on the list. We allow this so we
-		 * don't have to query the list on the producer side but on the
-		 * consumer side we only want each context to be considered
-		 * once. Use a bitmap to remember which contexts we've already
-		 * seen and quietly discard duplicate jobs
-		 */
-		if (test_and_set_bit(job->drawctxt->base.id, map)) {
-			kgsl_context_put(&job->drawctxt->base);
-			kmem_cache_free(jobs_cache, job);
-			continue;
-		}
-
-		/*
-		 * If gpu is in fault or dispatcher is halted, add back the jobs
-		 * so that they are processed after recovery or when dispatcher
-		 * is resumed.
-		 */
-		if (adreno_gpu_stopped(adreno_dev)) {
-			llist_add(&job->node, &dispatcher->jobs[id]);
-			continue;
-		}
-
-		ret = dispatcher_context_sendcmds(adreno_dev, job->drawctxt);
-
-		/*
-		 * If the context had nothing queued or the context has been
-		 * destroyed then drop the job
-		 */
-		if (!ret || ret == -ENOENT) {
-			kgsl_context_put(&job->drawctxt->base);
-			kmem_cache_free(jobs_cache, job);
-			continue;
-		}
-
-		/*
-		 * If the ringbuffer is full then requeue the job to be
-		 * considered first next time. Otherwise the context
-		 * either successfully submmitted to the GPU or another error
-		 * happened and it should go back on the regular queue
-		 */
-		if (ret == -EBUSY)
-			llist_add(&job->node, &dispatcher->requeue[id]);
-		else
-			llist_add(&job->node, &dispatcher->jobs[id]);
-	}
-}
-
-static void dispatcher_handle_jobs(struct adreno_device *adreno_dev, int id)
-{
-	struct adreno_dispatcher *dispatcher = &adreno_dev->dispatcher;
-	unsigned long map[BITS_TO_LONGS(KGSL_MEMSTORE_MAX)];
-	struct llist_node *requeue, *jobs;
-
-	memset(map, 0, sizeof(map));
-
-	requeue = llist_del_all(&dispatcher->requeue[id]);
-	jobs = llist_del_all(&dispatcher->jobs[id]);
-
-	dispatcher_handle_jobs_list(adreno_dev, id, map, requeue);
-	dispatcher_handle_jobs_list(adreno_dev, id, map, jobs);
 }
 
 /**
@@ -945,14 +882,105 @@ static void dispatcher_handle_jobs(struct adreno_device *adreno_dev, int id)
 static void _adreno_dispatcher_issuecmds(struct adreno_device *adreno_dev)
 {
 	struct adreno_dispatcher *dispatcher = &adreno_dev->dispatcher;
-	int i;
+	struct adreno_context *drawctxt, *next;
+	struct plist_head requeue, busy_list;
+	int ret;
 
 	/* Leave early if the dispatcher isn't in a happy state */
 	if (adreno_gpu_fault(adreno_dev) != 0)
 		return;
 
-	for (i = 0; i < ARRAY_SIZE(dispatcher->jobs); i++)
-		dispatcher_handle_jobs(adreno_dev, i);
+	plist_head_init(&requeue);
+	plist_head_init(&busy_list);
+
+	/* Try to fill the ringbuffers as much as possible */
+	while (1) {
+
+		/* Stop doing things if the dispatcher is paused or faulted */
+		if (adreno_gpu_fault(adreno_dev) != 0)
+			break;
+
+		if (adreno_gpu_halt(adreno_dev) != 0)
+			break;
+
+		spin_lock(&dispatcher->plist_lock);
+
+		if (plist_head_empty(&dispatcher->pending)) {
+			spin_unlock(&dispatcher->plist_lock);
+			break;
+		}
+
+		/* Get the next entry on the list */
+		drawctxt = plist_first_entry(&dispatcher->pending,
+			struct adreno_context, pending);
+
+		plist_del(&drawctxt->pending, &dispatcher->pending);
+
+		spin_unlock(&dispatcher->plist_lock);
+
+		if (kgsl_context_detached(&drawctxt->base) ||
+			kgsl_context_invalid(&drawctxt->base)) {
+			kgsl_context_put(&drawctxt->base);
+			continue;
+		}
+
+		ret = dispatcher_context_sendcmds(adreno_dev, drawctxt);
+
+		/* Don't bother requeuing on -ENOENT - context is detached */
+		if (ret != 0 && ret != -ENOENT) {
+			spin_lock(&dispatcher->plist_lock);
+
+			/*
+			 * Check to seen if the context had been requeued while
+			 * we were processing it (probably by another thread
+			 * pushing commands). If it has then shift it to the
+			 * requeue list if it was not able to submit commands
+			 * due to the dispatch_q being full. Also, do a put to
+			 * make sure the reference counting stays accurate.
+			 * If the node is empty then we will put it on the
+			 * requeue list and not touch the refcount since we
+			 * already hold it from the first time it went on the
+			 * list.
+			 */
+
+			if (!plist_node_empty(&drawctxt->pending)) {
+				plist_del(&drawctxt->pending,
+						&dispatcher->pending);
+				kgsl_context_put(&drawctxt->base);
+			}
+
+			if (ret == -EBUSY)
+				/* Inflight queue is full */
+				plist_add(&drawctxt->pending, &busy_list);
+			else
+				plist_add(&drawctxt->pending, &requeue);
+
+			spin_unlock(&dispatcher->plist_lock);
+		} else {
+			/*
+			 * If the context doesn't need be requeued put back the
+			 * refcount
+			 */
+
+			kgsl_context_put(&drawctxt->base);
+		}
+	}
+
+	spin_lock(&dispatcher->plist_lock);
+
+	/* Put the contexts that couldn't submit back on the pending list */
+	plist_for_each_entry_safe(drawctxt, next, &busy_list, pending) {
+		plist_del(&drawctxt->pending, &busy_list);
+		plist_add(&drawctxt->pending, &dispatcher->pending);
+	}
+
+	/* Now put the contexts that need to be requeued back on the list */
+	plist_for_each_entry_safe(drawctxt, next, &requeue, pending) {
+		plist_del(&drawctxt->pending, &requeue);
+		plist_add(&drawctxt->pending, &dispatcher->pending);
+	}
+
+	spin_unlock(&dispatcher->plist_lock);
 }
 
 static inline void _decrement_submit_now(struct kgsl_device *device)
@@ -1124,9 +1152,9 @@ static inline bool _verify_ib(struct kgsl_device_private *dev_priv,
 		return false;
 	}
 
-	/* Make sure that the address is in range and dword aligned */
+	/* Make sure that the address is mapped */
 	if (!kgsl_mmu_gpuaddr_in_range(private->pagetable, ib->gpuaddr,
-		ib->size) || !IS_ALIGNED(ib->gpuaddr, 4)) {
+		ib->size)) {
 		pr_context(device, context, "ctxt %d invalid ib gpuaddr %llX\n",
 			context->id, ib->gpuaddr);
 		return false;
@@ -1170,22 +1198,17 @@ static inline int _verify_cmdobj(struct kgsl_device_private *dev_priv,
 }
 
 static inline int _wait_for_room_in_context_queue(
-	struct adreno_context *drawctxt, u32 count) __must_hold(&drawctxt->lock)
+	struct adreno_context *drawctxt)
 {
 	int ret = 0;
 
-	/*
-	 * There is always a possibility that dispatcher may end up pushing
-	 * the last popped draw object back to the context drawqueue. Hence,
-	 * we can only queue up to _context_drawqueue_size - 1 here to make
-	 * sure we never let drawqueue->queued exceed _context_drawqueue_size.
-	 */
-	if ((drawctxt->queued + count) > (_context_drawqueue_size - 1)) {
+	/* Wait for room in the context queue */
+	while (drawctxt->queued >= _context_drawqueue_size) {
 		trace_adreno_drawctxt_sleep(drawctxt);
 		spin_unlock(&drawctxt->lock);
 
 		ret = wait_event_interruptible_timeout(drawctxt->wq,
-			_check_context_queue(drawctxt, count),
+			_check_context_queue(drawctxt),
 			msecs_to_jiffies(_context_queue_wait));
 
 		spin_lock(&drawctxt->lock);
@@ -1195,41 +1218,62 @@ static inline int _wait_for_room_in_context_queue(
 		 * Account for the possibility that the context got invalidated
 		 * while we were sleeping
 		 */
-		if (ret > 0)
+
+		if (ret >= 1) {
 			ret = _check_context_state(&drawctxt->base);
-		else if (ret == 0)
-			ret = -ETIMEDOUT;
+			if (ret)
+				return ret;
+		} else
+			return (ret == 0) ? -ETIMEDOUT : (int) ret;
 	}
 
-	return ret;
+	return 0;
 }
 
 static unsigned int _check_context_state_to_queue_cmds(
-	struct adreno_context *drawctxt, u32 count)
+	struct adreno_context *drawctxt)
 {
 	int ret = _check_context_state(&drawctxt->base);
 
 	if (ret)
 		return ret;
 
-	return _wait_for_room_in_context_queue(drawctxt, count);
+	return _wait_for_room_in_context_queue(drawctxt);
 }
 
 static void _queue_drawobj(struct adreno_context *drawctxt,
 	struct kgsl_drawobj *drawobj)
 {
-	struct kgsl_context *context = drawobj->context;
-
 	/* Put the command into the queue */
 	drawctxt->drawqueue[drawctxt->drawqueue_tail] = drawobj;
 	drawctxt->drawqueue_tail = (drawctxt->drawqueue_tail + 1) %
 			ADRENO_CONTEXT_DRAWQUEUE_SIZE;
 	drawctxt->queued++;
-	msm_perf_events_update(MSM_PERF_GFX, MSM_PERF_QUEUE,
-				pid_nr(context->proc_priv->pid),
-				context->id, drawobj->timestamp,
-				!!(drawobj->flags & KGSL_DRAWOBJ_END_OF_FRAME));
 	trace_adreno_cmdbatch_queued(drawobj, drawctxt->queued);
+}
+
+static int _queue_sparseobj(struct adreno_device *adreno_dev,
+	struct adreno_context *drawctxt, struct kgsl_drawobj_sparse *sparseobj,
+	uint32_t *timestamp, unsigned int user_ts)
+{
+	struct kgsl_drawobj *drawobj = DRAWOBJ(sparseobj);
+	int ret;
+
+	ret = get_timestamp(drawctxt, drawobj, timestamp, user_ts);
+	if (ret)
+		return ret;
+
+	/*
+	 * See if we can fastpath this thing - if nothing is
+	 * queued bind/unbind without queueing the context
+	 */
+	if (!drawctxt->queued)
+		return 1;
+
+	drawctxt->queued_timestamp = *timestamp;
+	_queue_drawobj(drawctxt, drawobj);
+
+	return 0;
 }
 
 static int drawctxt_queue_auxobj(struct adreno_device *adreno_dev,
@@ -1352,17 +1396,10 @@ int adreno_dispatcher_queue_cmds(struct kgsl_device_private *dev_priv,
 	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
 	struct adreno_context *drawctxt = ADRENO_CONTEXT(context);
 	struct adreno_dispatcher_drawqueue *dispatch_q;
-	struct adreno_dispatch_job *job;
 	int ret;
 	unsigned int i, user_ts;
 
-	/*
-	 * There is always a possibility that dispatcher may end up pushing
-	 * the last popped draw object back to the context drawqueue. Hence,
-	 * we can only queue up to _context_drawqueue_size - 1 here to make
-	 * sure we never let drawqueue->queued exceed _context_drawqueue_size.
-	 */
-	if (!count || count > _context_drawqueue_size - 1)
+	if (!count)
 		return -EINVAL;
 
 	ret = _check_context_state(&drawctxt->base);
@@ -1376,18 +1413,11 @@ int adreno_dispatcher_queue_cmds(struct kgsl_device_private *dev_priv,
 	/* wait for the suspend gate */
 	wait_for_completion(&device->halt_gate);
 
-	job = kmem_cache_alloc(jobs_cache, GFP_KERNEL);
-	if (!job)
-		return -ENOMEM;
-
-	job->drawctxt = drawctxt;
-
 	spin_lock(&drawctxt->lock);
 
-	ret = _check_context_state_to_queue_cmds(drawctxt, count);
+	ret = _check_context_state_to_queue_cmds(drawctxt);
 	if (ret) {
 		spin_unlock(&drawctxt->lock);
-		kmem_cache_free(jobs_cache, job);
 		return ret;
 	}
 
@@ -1405,7 +1435,6 @@ int adreno_dispatcher_queue_cmds(struct kgsl_device_private *dev_priv,
 		 */
 		if (timestamp_cmp(drawctxt->timestamp, user_ts) >= 0) {
 			spin_unlock(&drawctxt->lock);
-			kmem_cache_free(jobs_cache, job);
 			return -ERANGE;
 		}
 	}
@@ -1416,10 +1445,8 @@ int adreno_dispatcher_queue_cmds(struct kgsl_device_private *dev_priv,
 		case MARKEROBJ_TYPE:
 			ret = drawctxt_queue_markerobj(adreno_dev, drawctxt,
 				drawobj[i], timestamp, user_ts);
-			if (ret) {
+			if (ret)
 				spin_unlock(&drawctxt->lock);
-				kmem_cache_free(jobs_cache, job);
-			}
 
 			if (ret == 1)
 				goto done;
@@ -1431,7 +1458,6 @@ int adreno_dispatcher_queue_cmds(struct kgsl_device_private *dev_priv,
 				drawobj[i], timestamp, user_ts);
 			if (ret) {
 				spin_unlock(&drawctxt->lock);
-				kmem_cache_free(jobs_cache, job);
 				return ret;
 			}
 			break;
@@ -1443,13 +1469,25 @@ int adreno_dispatcher_queue_cmds(struct kgsl_device_private *dev_priv,
 				drawctxt, drawobj[i], timestamp, user_ts);
 			if (ret) {
 				spin_unlock(&drawctxt->lock);
-				kmem_cache_free(jobs_cache, job);
+				return ret;
+			}
+			break;
+		case SPARSEOBJ_TYPE:
+			ret = _queue_sparseobj(adreno_dev, drawctxt,
+					SPARSEOBJ(drawobj[i]),
+					timestamp, user_ts);
+			if (ret == 1) {
+				spin_unlock(&drawctxt->lock);
+				_retire_sparseobj(SPARSEOBJ(drawobj[i]),
+						drawctxt);
+				return 0;
+			} else if (ret) {
+				spin_unlock(&drawctxt->lock);
 				return ret;
 			}
 			break;
 		default:
 			spin_unlock(&drawctxt->lock);
-			kmem_cache_free(jobs_cache, job);
 			return -EINVAL;
 		}
 
@@ -1461,15 +1499,12 @@ int adreno_dispatcher_queue_cmds(struct kgsl_device_private *dev_priv,
 
 	spin_unlock(&drawctxt->lock);
 
+	if (device->pwrctrl.l2pc_update_queue)
+		kgsl_pwrctrl_update_l2pc(&adreno_dev->dev,
+				KGSL_L2PC_QUEUE_TIMEOUT);
+
 	/* Add the context to the dispatcher pending list */
-	if (_kgsl_context_get(&drawctxt->base)) {
-		trace_dispatch_queue_context(drawctxt);
-		llist_add(&job->node,
-			&adreno_dev->dispatcher.jobs[drawctxt->base.priority]);
-	} else {
-		kmem_cache_free(jobs_cache, job);
-		goto done;
-	}
+	dispatcher_queue_context(adreno_dev, drawctxt);
 
 	/*
 	 * Only issue commands if inflight is less than burst -this prevents us
@@ -1511,7 +1546,14 @@ static int _mark_context(int id, void *ptr, void *data)
 	return 0;
 }
 
-void adreno_mark_guilty_context(struct kgsl_device *device, unsigned int id)
+/**
+ * mark_guilty_context() - Mark the given context as guilty (failed recovery)
+ * @device: Pointer to a KGSL device structure
+ * @id: Context ID of the guilty context (or 0 to mark all as guilty)
+ *
+ * Mark the given (or all) context(s) as guilty (failed recovery)
+ */
+static void mark_guilty_context(struct kgsl_device *device, unsigned int id)
 {
 	/* Mark the status for all the contexts in the device */
 
@@ -1698,7 +1740,7 @@ static void adreno_fault_header(struct kgsl_device *device,
 			pr_fault(device, drawobj,
 				"%s fault ctx %d ctx_type %s ts %d and GX is OFF\n",
 				type, drawobj->context->id,
-				kgsl_context_type(drawctxt->type),
+				get_api_type_str(drawctxt->type),
 				drawobj->timestamp);
 		else
 			dev_err(device->dev, "RB[%d] : %s fault and GX is OFF\n",
@@ -1729,7 +1771,7 @@ static void adreno_fault_header(struct kgsl_device *device,
 		pr_fault(device, drawobj,
 			"%s fault ctx %d ctx_type %s ts %d status %8.8X rb %4.4x/%4.4x ib1 %16.16llX/%4.4x ib2 %16.16llX/%4.4x\n",
 			type, drawobj->context->id,
-			kgsl_context_type(drawctxt->type),
+			get_api_type_str(drawctxt->type),
 			drawobj->timestamp, status,
 			rptr, wptr, ib1base, ib1sz, ib2base, ib2sz);
 
@@ -1933,7 +1975,7 @@ static void process_cmdobj_fault(struct kgsl_device *device,
 		state, drawobj->context->id, drawobj->timestamp);
 
 	/* Mark the context as failed */
-	adreno_mark_guilty_context(device, drawobj->context->id);
+	mark_guilty_context(device, drawobj->context->id);
 
 	/* Invalidate the context */
 	adreno_drawctxt_invalidate(device, drawobj->context);
@@ -1971,8 +2013,7 @@ static void recover_dispatch_q(struct kgsl_device *device,
 						dispatch_q->cmd_q[ptr];
 			struct kgsl_drawobj *drawobj = DRAWOBJ(cmdobj);
 
-			adreno_mark_guilty_context(device,
-				drawobj->context->id);
+			mark_guilty_context(device, drawobj->context->id);
 			adreno_drawctxt_invalidate(device, drawobj->context);
 			kgsl_drawobj_destroy(drawobj);
 
@@ -2045,7 +2086,7 @@ replay:
 				replay[i]->base.timestamp);
 
 			/* Mark this context as guilty (failed recovery) */
-			adreno_mark_guilty_context(device,
+			mark_guilty_context(device,
 				replay[i]->base.context->id);
 
 			adreno_drawctxt_invalidate(device,
@@ -2088,7 +2129,7 @@ static void do_header_and_snapshot(struct kgsl_device *device, int fault,
 static int dispatcher_do_fault(struct adreno_device *adreno_dev)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-	const struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
+	struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
 	struct adreno_dispatcher *dispatcher = &adreno_dev->dispatcher;
 	struct adreno_dispatcher_drawqueue *dispatch_q = NULL, *dispatch_q_temp;
 	struct adreno_ringbuffer *rb;
@@ -2099,7 +2140,7 @@ static int dispatcher_do_fault(struct adreno_device *adreno_dev)
 	int ret, i;
 	int fault;
 	int halt;
-	bool gx_on;
+	bool gx_on, smmu_stalled = false;
 
 	fault = atomic_xchg(&dispatcher->fault, 0);
 	if (fault == 0)
@@ -2140,18 +2181,20 @@ static int dispatcher_do_fault(struct adreno_device *adreno_dev)
 	 * proceed if the fault handler has already run in the IRQ thread,
 	 * else return early to give the fault handler a chance to run.
 	 */
-	if (!(fault & ADRENO_IOMMU_PAGE_FAULT) &&
-		(adreno_is_a5xx(adreno_dev) || adreno_is_a6xx(adreno_dev)) &&
-		gx_on) {
+	if (gx_on) {
 		unsigned int val;
 
 		adreno_readreg(adreno_dev, ADRENO_REG_RBBM_STATUS3, &val);
-		if (val & BIT(24)) {
-			mutex_unlock(&device->mutex);
-			dev_err(device->dev,
-				"SMMU is stalled without a pagefault\n");
-			return -EBUSY;
-		}
+		if (val & BIT(24))
+			smmu_stalled = true;
+	}
+
+	if (!(fault & ADRENO_IOMMU_PAGE_FAULT) &&
+		(adreno_is_a5xx(adreno_dev) || adreno_is_a6xx(adreno_dev)) &&
+		smmu_stalled) {
+		mutex_unlock(&device->mutex);
+		dev_err(device->dev, "SMMU is stalled without a pagefault\n");
+		return -EBUSY;
 	}
 
 	/* Turn off all the timers */
@@ -2187,7 +2230,7 @@ static int dispatcher_do_fault(struct adreno_device *adreno_dev)
 		adreno_dispatch_retire_drawqueue(adreno_dev,
 			&(rb->dispatch_q));
 		/* Select the active dispatch_q */
-		if (base == rb->buffer_desc->gpuaddr) {
+		if (base == rb->buffer_desc.gpuaddr) {
 			dispatch_q = &(rb->dispatch_q);
 			hung_rb = rb;
 			if (adreno_dev->cur_rb != hung_rb) {
@@ -2218,8 +2261,20 @@ static int dispatcher_do_fault(struct adreno_device *adreno_dev)
 		gpudev->gpu_keepalive(adreno_dev, false);
 
 	/* Terminate the stalled transaction and resume the IOMMU */
-	if (fault & ADRENO_IOMMU_PAGE_FAULT)
-		kgsl_mmu_pagefault_resume(&device->mmu);
+	if (fault & ADRENO_IOMMU_PAGE_FAULT) {
+		/*
+		 * This needs to be triggered only if GBIF is supported, GMU is
+		 * not enabled and SMMU is stalled because sequence is only
+		 * valid for GPU which has GBIF and If GMU is enabled this is
+		 * taken care in GMU suspend and it is required only if SMMU is
+		 * stalled.
+		 */
+		if (adreno_has_gbif(adreno_dev) &&
+			!gmu_core_isenabled(device) && smmu_stalled)
+			adreno_smmu_resume(adreno_dev);
+		else
+			kgsl_mmu_pagefault_resume(&device->mmu);
+	}
 
 	/* Reset the dispatcher queue */
 	dispatcher->inflight = 0;
@@ -2235,11 +2290,11 @@ static int dispatcher_do_fault(struct adreno_device *adreno_dev)
 	 */
 
 	if (hung_rb != NULL) {
-		kgsl_sharedmem_writel(device->memstore,
-			MEMSTORE_RB_OFFSET(hung_rb, soptimestamp),
-			hung_rb->timestamp);
+		kgsl_sharedmem_writel(device, &device->memstore,
+				MEMSTORE_RB_OFFSET(hung_rb, soptimestamp),
+				hung_rb->timestamp);
 
-		kgsl_sharedmem_writel(device->memstore,
+		kgsl_sharedmem_writel(device, &device->memstore,
 				MEMSTORE_RB_OFFSET(hung_rb, eoptimestamp),
 				hung_rb->timestamp);
 
@@ -2247,7 +2302,10 @@ static int dispatcher_do_fault(struct adreno_device *adreno_dev)
 		kgsl_process_event_group(device, &hung_rb->events);
 	}
 
-	ret = adreno_reset(device, fault);
+	if (gpudev->reset)
+		ret = gpudev->reset(device, fault);
+	else
+		ret = adreno_reset(device, fault);
 
 	mutex_unlock(&device->mutex);
 
@@ -2278,44 +2336,35 @@ static inline int drawobj_consumed(struct kgsl_drawobj *drawobj,
 		(timestamp_cmp(retired, drawobj->timestamp) < 0));
 }
 
-static const char *_ft_type(enum kgsl_ft_policy_bits nr)
-{
-	if (nr == KGSL_FT_OFF)
-		return "off";
-	else if (nr == KGSL_FT_REPLAY)
-		return "replay";
-	else if (nr == KGSL_FT_SKIPIB)
-		return "skipib";
-	else if (nr == KGSL_FT_SKIPFRAME)
-		return "skipfame";
-	else if (nr == KGSL_FT_DISABLE)
-		return "disable";
-	else if (nr == KGSL_FT_TEMP_DISABLE)
-		return "temp";
-	else if (nr == KGSL_FT_THROTTLE)
-		return "throttle";
-	else if (nr == KGSL_FT_SKIPCMD)
-		return "skipcmd";
-
-	return "";
-}
-
 static void _print_recovery(struct kgsl_device *device,
 		struct kgsl_drawobj_cmd *cmdobj)
 {
-	int nr = find_first_bit(&cmdobj->fault_recovery, BITS_PER_LONG);
+	static struct {
+		unsigned int mask;
+		const char *str;
+	} flags[] = { ADRENO_FT_TYPES };
+
+	int i, nr = find_first_bit(&cmdobj->fault_recovery, BITS_PER_LONG);
+	char *result = "unknown";
 	struct kgsl_drawobj *drawobj = DRAWOBJ(cmdobj);
+
+	for (i = 0; i < ARRAY_SIZE(flags); i++) {
+		if (flags[i].mask == BIT(nr)) {
+			result = (char *) flags[i].str;
+			break;
+		}
+	}
 
 	pr_context(device, drawobj->context,
 		"gpu %s ctx %d ts %d policy %lX\n",
-		_ft_type(nr), drawobj->context->id, drawobj->timestamp,
+		result, drawobj->context->id, drawobj->timestamp,
 		cmdobj->fault_recovery);
 }
 
 static void cmdobj_profile_ticks(struct adreno_device *adreno_dev,
 	struct kgsl_drawobj_cmd *cmdobj, uint64_t *start, uint64_t *retire)
 {
-	void *ptr = adreno_dev->profile_buffer->hostptr;
+	void *ptr = adreno_dev->profile_buffer.hostptr;
 	struct adreno_drawobj_profile_entry *entry;
 
 	entry = (struct adreno_drawobj_profile_entry *)
@@ -2333,10 +2382,7 @@ static void retire_cmdobj(struct adreno_device *adreno_dev,
 	struct adreno_dispatcher *dispatcher = &adreno_dev->dispatcher;
 	struct kgsl_drawobj *drawobj = DRAWOBJ(cmdobj);
 	struct adreno_context *drawctxt = ADRENO_CONTEXT(drawobj->context);
-	struct adreno_ringbuffer *rb = drawctxt->rb;
-	struct kgsl_context *context = drawobj->context;
 	uint64_t start = 0, end = 0;
-	struct retire_info info = {0};
 
 	if (cmdobj->fault_recovery != 0) {
 		set_bit(ADRENO_CONTEXT_FAULT, &drawobj->context->priv);
@@ -2346,36 +2392,20 @@ static void retire_cmdobj(struct adreno_device *adreno_dev,
 	if (test_bit(CMDOBJ_PROFILE, &cmdobj->priv))
 		cmdobj_profile_ticks(adreno_dev, cmdobj, &start, &end);
 
-	info.inflight = (int)dispatcher->inflight;
-	info.rb_id = rb->id;
-	info.wptr = rb->wptr;
-	info.timestamp = drawobj->timestamp;
-	info.sop = start;
-	info.eop = end;
-
-	msm_perf_events_update(MSM_PERF_GFX, MSM_PERF_RETIRED,
-			       pid_nr(context->proc_priv->pid),
-			       context->id, drawobj->timestamp,
-			       !!(drawobj->flags & KGSL_DRAWOBJ_END_OF_FRAME));
-
-	if (drawobj->flags & KGSL_DRAWOBJ_END_OF_FRAME)
-		atomic64_inc(&context->proc_priv->frame_count);
-
 	/*
 	 * For A3xx we still get the rptr from the CP_RB_RPTR instead of
 	 * rptr scratch out address. At this point GPU clocks turned off.
 	 * So avoid reading GPU register directly for A3xx.
 	 */
-	if (adreno_is_a3xx(adreno_dev)) {
-		trace_adreno_cmdbatch_retired(drawobj->context, &info,
-			drawobj->flags, rb->dispatch_q.inflight,
-			cmdobj->fault_recovery);
-	} else {
-		info.rptr = adreno_get_rptr(rb);
-		trace_adreno_cmdbatch_retired(drawobj->context, &info,
-			drawobj->flags, rb->dispatch_q.inflight,
-			cmdobj->fault_recovery);
-	}
+	if (adreno_is_a3xx(adreno_dev))
+		trace_adreno_cmdbatch_retired(drawobj,
+			(int) dispatcher->inflight, start, end,
+			ADRENO_DRAWOBJ_RB(drawobj), 0, cmdobj->fault_recovery);
+	else
+		trace_adreno_cmdbatch_retired(drawobj,
+			(int) dispatcher->inflight, start, end,
+			ADRENO_DRAWOBJ_RB(drawobj),
+			adreno_get_rptr(drawctxt->rb), cmdobj->fault_recovery);
 
 	drawctxt->submit_retire_ticks[drawctxt->ticks_index] =
 		end - cmdobj->submit_ticks;
@@ -2491,7 +2521,8 @@ static void _dispatcher_update_timers(struct adreno_device *adreno_dev)
 	/* Kick the idle timer */
 	mutex_lock(&device->mutex);
 	kgsl_pwrscale_update(device);
-	kgsl_start_idle_timer(device);
+	mod_timer(&device->idle_timer,
+		jiffies + device->pwrctrl.interval_timeout);
 	mutex_unlock(&device->mutex);
 
 	/* Check to see if we need to update the command timer */
@@ -2518,7 +2549,7 @@ static void _dispatcher_power_down(struct adreno_device *adreno_dev)
 	del_timer_sync(&dispatcher->fault_timer);
 
 	if (test_bit(ADRENO_DISPATCHER_POWER, &dispatcher->priv)) {
-		adreno_active_count_put(adreno_dev);
+		kgsl_active_count_put(device);
 		clear_bit(ADRENO_DISPATCHER_POWER, &dispatcher->priv);
 	}
 
@@ -2532,7 +2563,7 @@ static void adreno_dispatcher_work(struct kthread_work *work)
 	struct adreno_device *adreno_dev =
 		container_of(dispatcher, struct adreno_device, dispatcher);
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-	const struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
+	struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
 	int count = 0;
 	unsigned int i = 0;
 
@@ -2697,116 +2728,6 @@ void adreno_dispatcher_stop_fault_timer(struct kgsl_device *device)
 	del_timer_sync(&dispatcher->fault_timer);
 }
 
-static int _skipsaverestore_store(struct adreno_device *adreno_dev, bool val)
-{
-	adreno_dev->preempt.skipsaverestore = val ? true : false;
-	return 0;
-}
-
-static bool _skipsaverestore_show(struct adreno_device *adreno_dev)
-{
-	return adreno_dev->preempt.skipsaverestore;
-}
-
-static int _usesgmem_store(struct adreno_device *adreno_dev, bool val)
-{
-	adreno_dev->preempt.usesgmem = val ? true : false;
-	return 0;
-}
-
-static bool _usesgmem_show(struct adreno_device *adreno_dev)
-{
-	return adreno_dev->preempt.usesgmem;
-}
-
-static int _preempt_level_store(struct adreno_device *adreno_dev,
-		unsigned int val)
-{
-	adreno_dev->preempt.preempt_level = min_t(unsigned int, val, 2);
-	return 0;
-}
-
-static unsigned int _preempt_level_show(struct adreno_device *adreno_dev)
-{
-	return adreno_dev->preempt.preempt_level;
-}
-
-static void change_preemption(struct adreno_device *adreno_dev, void *priv)
-{
-	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-	struct kgsl_context *context;
-	struct adreno_context *drawctxt;
-	struct adreno_ringbuffer *rb;
-	int id, i, ret;
-
-	/* Make sure all ringbuffers are finished */
-	FOR_EACH_RINGBUFFER(adreno_dev, rb, i) {
-		ret = adreno_ringbuffer_waittimestamp(rb, rb->timestamp,
-			2 * 1000);
-		if (ret) {
-			dev_err(device->dev,
-				"Cannot disable preemption because couldn't idle ringbuffer[%d] ret: %d\n",
-				rb->id, ret);
-			return;
-		}
-	}
-
-	change_bit(ADRENO_DEVICE_PREEMPTION, &adreno_dev->priv);
-	adreno_dev->cur_rb = &adreno_dev->ringbuffers[0];
-	adreno_dev->next_rb = NULL;
-	adreno_dev->prev_rb = NULL;
-
-	/* Update the ringbuffer for each draw context */
-	write_lock(&device->context_lock);
-	idr_for_each_entry(&device->context_idr, context, id) {
-		drawctxt = ADRENO_CONTEXT(context);
-		drawctxt->rb = adreno_ctx_get_rb(adreno_dev, drawctxt);
-
-		/*
-		 * Make sure context destroy checks against the correct
-		 * ringbuffer's timestamp.
-		 */
-		adreno_rb_readtimestamp(adreno_dev, drawctxt->rb,
-			KGSL_TIMESTAMP_RETIRED, &drawctxt->internal_timestamp);
-	}
-	write_unlock(&device->context_lock);
-}
-
-static int _preemption_store(struct adreno_device *adreno_dev, bool val)
-{
-	if (!(ADRENO_FEATURE(adreno_dev, ADRENO_PREEMPTION)) ||
-		(test_bit(ADRENO_DEVICE_PREEMPTION,
-		&adreno_dev->priv) == val))
-		return 0;
-
-	return adreno_power_cycle(adreno_dev, change_preemption, NULL);
-}
-
-static bool _preemption_show(struct adreno_device *adreno_dev)
-{
-	return adreno_is_preemption_enabled(adreno_dev);
-}
-
-static unsigned int _preempt_count_show(struct adreno_device *adreno_dev)
-{
-	return adreno_dev->preempt.count;
-}
-
-static ADRENO_SYSFS_BOOL(preemption);
-static ADRENO_SYSFS_U32(preempt_level);
-static ADRENO_SYSFS_BOOL(usesgmem);
-static ADRENO_SYSFS_BOOL(skipsaverestore);
-static ADRENO_SYSFS_RO_U32(preempt_count);
-
-static const struct attribute *_preempt_attr_list[] = {
-	&adreno_attr_preemption.attr.attr,
-	&adreno_attr_preempt_level.attr.attr,
-	&adreno_attr_usesgmem.attr.attr,
-	&adreno_attr_skipsaverestore.attr.attr,
-	&adreno_attr_preempt_count.attr.attr,
-	NULL,
-};
-
 /**
  * adreno_dispatcher_close() - close the dispatcher
  * @adreno_dev: pointer to the adreno device structure
@@ -2818,7 +2739,6 @@ void adreno_dispatcher_close(struct adreno_device *adreno_dev)
 	struct adreno_dispatcher *dispatcher = &adreno_dev->dispatcher;
 	int i;
 	struct adreno_ringbuffer *rb;
-	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 
 	mutex_lock(&dispatcher->mutex);
 	del_timer_sync(&dispatcher->timer);
@@ -2838,10 +2758,6 @@ void adreno_dispatcher_close(struct adreno_device *adreno_dev)
 	mutex_unlock(&dispatcher->mutex);
 
 	kobject_put(&dispatcher->kobj);
-
-	kmem_cache_destroy(jobs_cache);
-
-	sysfs_remove_files(&device->dev->kobj, _preempt_attr_list);
 }
 
 struct dispatcher_attribute {
@@ -2979,19 +2895,9 @@ int adreno_dispatcher_init(struct adreno_device *adreno_dev)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct adreno_dispatcher *dispatcher = &adreno_dev->dispatcher;
-	int ret, i;
-
-	if (test_bit(ADRENO_DISPATCHER_INIT, &dispatcher->priv))
-		return 0;
+	int ret;
 
 	memset(dispatcher, 0, sizeof(*dispatcher));
-
-	ret = kobject_init_and_add(&dispatcher->kobj, &ktype_dispatcher,
-		&device->dev->kobj, "dispatch");
-	if (ret)
-		return ret;
-
-	WARN_ON(sysfs_create_files(&device->dev->kobj, _preempt_attr_list));
 
 	mutex_init(&dispatcher->mutex);
 
@@ -3004,16 +2910,13 @@ int adreno_dispatcher_init(struct adreno_device *adreno_dev)
 	init_completion(&dispatcher->idle_gate);
 	complete_all(&dispatcher->idle_gate);
 
-	jobs_cache = KMEM_CACHE(adreno_dispatch_job, 0);
+	plist_head_init(&dispatcher->pending);
+	spin_lock_init(&dispatcher->plist_lock);
 
-	for (i = 0; i < ARRAY_SIZE(dispatcher->jobs); i++) {
-		init_llist_head(&dispatcher->jobs[i]);
-		init_llist_head(&dispatcher->requeue[i]);
-	}
+	ret = kobject_init_and_add(&dispatcher->kobj, &ktype_dispatcher,
+		&device->dev->kobj, "dispatch");
 
-	set_bit(ADRENO_DISPATCHER_INIT, &dispatcher->priv);
-
-	return 0;
+	return ret;
 }
 
 void adreno_dispatcher_halt(struct kgsl_device *device)
@@ -3041,14 +2944,13 @@ int adreno_dispatcher_idle(struct adreno_device *adreno_dev)
 	struct adreno_dispatcher *dispatcher = &adreno_dev->dispatcher;
 	int ret;
 
-	if (device->state != KGSL_STATE_ACTIVE)
+	if (!test_bit(ADRENO_DEVICE_STARTED, &adreno_dev->priv))
 		return 0;
 
 	/*
 	 * Ensure that this function is not called when dispatcher
 	 * mutex is held and device is started
 	 */
-
 	if (WARN_ON(mutex_is_locked(&dispatcher->mutex)))
 		return -EDEADLK;
 

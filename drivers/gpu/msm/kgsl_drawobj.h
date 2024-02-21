@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Copyright (c) 2016-2020, The Linux Foundation. All rights reserved.
- * Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2016-2019, 2021, The Linux Foundation. All rights reserved.
  */
 
 #ifndef __KGSL_DRAWOBJ_H
@@ -16,10 +15,15 @@
 	container_of(obj, struct kgsl_drawobj_sync, base)
 #define CMDOBJ(obj) \
 	container_of(obj, struct kgsl_drawobj_cmd, base)
+#define SPARSEOBJ(obj) \
+	container_of(obj, struct kgsl_drawobj_sparse, base)
+#define TIMELINEOBJ(obj) \
+	container_of(obj, struct kgsl_drawobj_timeline, base)
 
 #define CMDOBJ_TYPE     BIT(0)
 #define MARKEROBJ_TYPE  BIT(1)
 #define SYNCOBJ_TYPE    BIT(2)
+#define SPARSEOBJ_TYPE  BIT(3)
 #define TIMELINEOBJ_TYPE    BIT(4)
 
 /**
@@ -38,7 +42,7 @@ struct kgsl_drawobj {
 	uint32_t timestamp;
 	unsigned long flags;
 	struct kref refcount;
-	/** @destroy: Callbak function to take down the object */
+	/** @destroy: Callback function to take down the object */
 	void (*destroy)(struct kgsl_drawobj *drawobj);
 	/** @destroy_object: Callback function to free the object memory */
 	void (*destroy_object)(struct kgsl_drawobj *drawobj);
@@ -121,12 +125,6 @@ struct kgsl_drawobj_timeline {
 	int count;
 };
 
-static inline struct kgsl_drawobj_timeline *
-TIMELINEOBJ(struct kgsl_drawobj *obj)
-{
-	return container_of(obj, struct kgsl_drawobj_timeline, base);
-}
-
 #define KGSL_FENCE_NAME_LEN 74
 
 struct fence_info {
@@ -145,7 +143,7 @@ struct event_timeline_info {
 
 /**
  * struct kgsl_drawobj_sync_event
- * @id: identifer (positiion within the pending bitmap)
+ * @id: Identifer (position within the pending bitmap)
  * @type: Syncpoint type
  * @syncobj: Pointer to the syncobj that owns the sync event
  * @context: KGSL context for whose timestamp we want to
@@ -171,8 +169,24 @@ struct kgsl_drawobj_sync_event {
 	struct dma_fence *fence;
 	/** @cb: Callback struct for KGSL_CMD_SYNCPOINT_TYPE_TIMELINE */
 	struct dma_fence_cb cb;
-	/** @work : work_struct for KGSL_CMD_SYNCPOINT_TYPE_TIMELINE */
-	struct work_struct work;
+	/** @work : irq worker for KGSL_CMD_SYNCPOINT_TYPE_TIMELINE */
+	struct irq_work work;
+};
+
+/**
+ * struct kgsl_drawobj_sparse - KGSl sparse obj descriptor
+ * @base: Base kgsl_obj, this needs to be the first entry
+ * @id: virtual id of the bind/unbind
+ * @sparselist: list of binds/unbinds
+ * @size: Size of kgsl_sparse_bind_object
+ * @count: Number of elements in list
+ */
+struct kgsl_drawobj_sparse {
+	struct kgsl_drawobj base;
+	unsigned int id;
+	struct list_head sparselist;
+	unsigned int size;
+	unsigned int count;
 };
 
 #define KGSL_DRAWOBJ_FLAGS \
@@ -190,7 +204,6 @@ struct kgsl_drawobj_sync_event {
  *           command obj
  * @CMDOBJ_WFI - Force wait-for-idle for the submission
  * @CMDOBJ_PROFILE - store the start / retire ticks for
- * @CMDOBJ_FAULT - Mark the command object as faulted
  * the command obj in the profiling buffer
  */
 enum kgsl_drawobj_cmd_priv {
@@ -198,7 +211,6 @@ enum kgsl_drawobj_cmd_priv {
 	CMDOBJ_FORCE_PREAMBLE,
 	CMDOBJ_WFI,
 	CMDOBJ_PROFILE,
-	CMDOBJ_FAULT,
 };
 
 struct kgsl_ibdesc;
@@ -229,6 +241,12 @@ int kgsl_drawobj_sync_add_synclist(struct kgsl_device *device,
 int kgsl_drawobj_sync_add_sync(struct kgsl_device *device,
 		struct kgsl_drawobj_sync *syncobj,
 		struct kgsl_cmd_syncpoint *sync);
+struct kgsl_drawobj_sparse *kgsl_drawobj_sparse_create(
+		struct kgsl_device *device,
+		struct kgsl_context *context, unsigned int flags);
+int kgsl_drawobj_sparse_add_sparselist(struct kgsl_device *device,
+		struct kgsl_drawobj_sparse *sparseobj, unsigned int id,
+		void __user *ptr, unsigned int size, unsigned int count);
 
 int kgsl_drawobjs_cache_init(void);
 void kgsl_drawobjs_cache_exit(void);
@@ -288,7 +306,7 @@ kgsl_drawobj_timeline_create(struct kgsl_device *device,
 		struct kgsl_context *context);
 
 /**
- * kgsl_drwobj_add_timeline - Add a timeline to a timeline drawobj
+ * kgsl_drawobj_add_timeline - Add a timeline to a timeline drawobj
  * @dev_priv: Pointer to the process private data
  * @timelineobj: Pointer to a timeline drawobject
  * @src: Ponter to the &struct kgsl_timeline_val from userspace

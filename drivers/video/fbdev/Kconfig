@@ -64,7 +64,6 @@ config FB_DDC
 	tristate
 	depends on FB
 	select I2C_ALGOBIT
-	select I2C
 
 config FB_BOOT_VESA_SUPPORT
 	bool

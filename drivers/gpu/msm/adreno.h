@@ -1,20 +1,26 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Copyright (c) 2008-2021, The Linux Foundation. All rights reserved.
- * Copyright (c) 2022-2023, Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 #ifndef __ADRENO_H
 #define __ADRENO_H
 
-#include <linux/iopoll.h>
-#include <linux/of.h>
-#include "adreno_coresight.h"
 #include "adreno_dispatch.h"
 #include "adreno_drawctxt.h"
 #include "adreno_perfcounter.h"
 #include "adreno_profile.h"
 #include "adreno_ringbuffer.h"
 #include "kgsl_sharedmem.h"
+
+#define DEVICE_3D_NAME "kgsl-3d"
+#define DEVICE_3D0_NAME "kgsl-3d0"
+
+/* Index to preemption scratch buffer to store KMD postamble */
+#define KMD_POSTAMBLE_IDX 100
+
+/* Index to preemption scratch buffer to store KMD postamble */
+#define KMD_POSTAMBLE_IDX 100
 
 /* ADRENO_DEVICE - Given a kgsl_device return the adreno device struct */
 #define ADRENO_DEVICE(device) \
@@ -29,12 +35,6 @@
 
 /* ADRENO_GPU_DEVICE - Given an adreno device return the GPU specific struct */
 #define ADRENO_GPU_DEVICE(_a) ((_a)->gpucore->gpudev)
-
-/*
- * ADRENO_POWER_OPS - Given an adreno device return the GPU specific power
- * ops
- */
-#define ADRENO_POWER_OPS(_a) ((_a)->gpucore->gpudev->power_ops)
 
 #define ADRENO_CHIPID_CORE(_id) (((_id) >> 24) & 0xFF)
 #define ADRENO_CHIPID_MAJOR(_id) (((_id) >> 16) & 0xFF)
@@ -87,6 +87,8 @@
 #define ADRENO_GPMU BIT(7)
 /* The GPMU supports Limits Management */
 #define ADRENO_LM BIT(8)
+/* The core uses 64 bit GPU addresses */
+#define ADRENO_64BIT BIT(9)
 /* The GPU supports retention for cpz registers */
 #define ADRENO_CPZ_RETENTION BIT(10)
 /* The core has soft fault detection available */
@@ -106,40 +108,58 @@
  * for droop mitigation
  */
 #define ADRENO_ACD BIT(17)
+/* ECP enabled GMU */
+#define ADRENO_ECP BIT(18)
 /* Cooperative reset enabled GMU */
-#define ADRENO_COOP_RESET BIT(18)
+#define ADRENO_COOP_RESET BIT(19)
 /* Indicates that the specific target is no longer supported */
-#define ADRENO_DEPRECATED BIT(19)
+#define ADRENO_DEPRECATED BIT(20)
 /* The target supports ringbuffer level APRIV */
-#define ADRENO_APRIV BIT(20)
-/* The GMU supports Battery Current Limiting */
-#define ADRENO_BCL BIT(21)
+#define ADRENO_APRIV BIT(21)
+/*
+ * Use SHMEM for page allocation. There will be no support
+ * for pools and higher order pages.
+ */
+#define ADRENO_USE_SHMEM BIT(22)
+/*
+ * Make pages available for reclaim. Process foreground/background
+ * activity is known through sysfs exposed per process. Based on
+ * this, pages are unpinned and made available to Per Process
+ * Reclaim (PPR). SHMEM is used for allocation of pages and
+ * support for pools is removed.
+ */
+#define ADRENO_PROCESS_RECLAIM BIT(23)
+
 /*
  * Adreno GPU quirks - control bits for various workarounds
  */
 
 /* Set TWOPASSUSEWFI in PC_DBG_ECO_CNTL (5XX/6XX) */
 #define ADRENO_QUIRK_TWO_PASS_USE_WFI BIT(0)
+/* Lock/unlock mutex to sync with the IOMMU */
+#define ADRENO_QUIRK_IOMMU_SYNC BIT(1)
 /* Submit critical packets at GPU wake up */
-#define ADRENO_QUIRK_CRITICAL_PACKETS BIT(1)
+#define ADRENO_QUIRK_CRITICAL_PACKETS BIT(2)
 /* Mask out RB1-3 activity signals from HW hang detection logic */
-#define ADRENO_QUIRK_FAULT_DETECT_MASK BIT(2)
+#define ADRENO_QUIRK_FAULT_DETECT_MASK BIT(3)
 /* Disable RB sampler datapath clock gating optimization */
-#define ADRENO_QUIRK_DISABLE_RB_DP2CLOCKGATING BIT(3)
+#define ADRENO_QUIRK_DISABLE_RB_DP2CLOCKGATING BIT(4)
 /* Disable local memory(LM) feature to avoid corner case error */
-#define ADRENO_QUIRK_DISABLE_LMLOADKILL BIT(4)
+#define ADRENO_QUIRK_DISABLE_LMLOADKILL BIT(5)
 /* Allow HFI to use registers to send message to GMU */
-#define ADRENO_QUIRK_HFI_USE_REG BIT(5)
+#define ADRENO_QUIRK_HFI_USE_REG BIT(6)
 /* Only set protected SECVID registers once */
-#define ADRENO_QUIRK_SECVID_SET_ONCE BIT(6)
+#define ADRENO_QUIRK_SECVID_SET_ONCE BIT(7)
 /*
  * Limit number of read and write transactions from
  * UCHE block to GBIF to avoid possible deadlock
  * between GBIF, SMMU and MEMNOC.
  */
 #define ADRENO_QUIRK_LIMIT_UCHE_GBIF_RW BIT(8)
+/* Select alternate secure context bank for mmu */
+#define ADRENO_QUIRK_MMU_SECURE_CB_ALT BIT(9)
 /* Do explicit mode control of cx gdsc */
-#define ADRENO_QUIRK_CX_GDSC BIT(9)
+#define ADRENO_QUIRK_CX_GDSC BIT(10)
 
 /* Flags to control command packet settings */
 #define KGSL_CMD_FLAGS_NONE             0
@@ -161,6 +181,9 @@
 
 /* Number of times to try hard reset for pre-a6xx GPUs */
 #define NUM_TIMES_RESET_RETRY 4
+
+/* Number of times to poll the AHB fence in ISR */
+#define FENCE_RETRY_MAX 100
 
 /* One cannot wait forever for the core to idle, so set an upper limit to the
  * amount of time to wait for the core to go idle
@@ -186,6 +209,7 @@ enum adreno_gpurev {
 	ADRENO_REV_A418 = 418,
 	ADRENO_REV_A420 = 420,
 	ADRENO_REV_A430 = 430,
+	ADRENO_REV_A504 = 504,
 	ADRENO_REV_A505 = 505,
 	ADRENO_REV_A506 = 506,
 	ADRENO_REV_A508 = 508,
@@ -202,10 +226,7 @@ enum adreno_gpurev {
 	ADRENO_REV_A620 = 620,
 	ADRENO_REV_A630 = 630,
 	ADRENO_REV_A640 = 640,
-	ADRENO_REV_A642 = 642,
-	ADRENO_REV_A643 = 643,
 	ADRENO_REV_A650 = 650,
-	ADRENO_REV_A660 = 660,
 	ADRENO_REV_A680 = 680,
 	ADRENO_REV_A702 = 702,
 };
@@ -219,7 +240,15 @@ enum adreno_gpurev {
 #define ADRENO_CTX_DETATCH_TIMEOUT_FAULT BIT(6)
 #define ADRENO_GMU_FAULT_SKIP_SNAPSHOT BIT(7)
 
+#define ADRENO_SPTP_PC_CTRL 0
+#define ADRENO_LM_CTRL      1
+#define ADRENO_HWCG_CTRL    2
+#define ADRENO_THROTTLING_CTRL 3
+#define ADRENO_ACD_CTRL 4
+
 /* VBIF,  GBIF halt request and ack mask */
+#define GBIF_HALT_REQUEST       0x1E0
+#define VBIF_RESET_ACK_MASK     0x00f0
 #define VBIF_RESET_ACK_TIMEOUT  100
 
 /* number of throttle counters for DCVS adjustment */
@@ -233,7 +262,11 @@ struct adreno_gpudev;
 #define ADRENO_PREEMPT_TIMEOUT 10000
 
 #define PREEMPT_SCRATCH_ADDR(dev, id) \
-	((dev)->preempt.scratch->gpuaddr + (id * sizeof(u64)))
+	((dev)->preempt.scratch.gpuaddr + (id * sizeof(u64)))
+
+#define ADRENO_INT_BIT(a, _bit) (((a)->gpucore->gpudev->int_bits) ? \
+		(adreno_get_int(a, _bit) < 0 ? 0 : \
+		BIT(adreno_get_int(a, _bit))) : 0)
 
 /**
  * enum adreno_preempt_states
@@ -257,7 +290,8 @@ enum adreno_preempt_states {
 /**
  * struct adreno_preemption
  * @state: The current state of preemption
- * @scratch: Per-target scratch memory for implementation specific functionality
+ * @scratch: Memory descriptor for the memory where the GPU writes the
+ * current ctxt record address and preemption counters on switch
  * @timer: A timer to make sure preemption doesn't stall
  * @work: A work struct for the preemption worker (for 5XX)
  * preempt_level: The level of preemption (for 6XX)
@@ -268,7 +302,7 @@ enum adreno_preempt_states {
  */
 struct adreno_preemption {
 	atomic_t state;
-	struct kgsl_memdesc *scratch;
+	struct kgsl_memdesc scratch;
 	struct timer_list timer;
 	struct work_struct work;
 	unsigned int preempt_level;
@@ -277,6 +311,7 @@ struct adreno_preemption {
 	unsigned int count;
 	u32 postamble_len;
 };
+
 
 struct adreno_busy_data {
 	unsigned int gpu_busy;
@@ -301,7 +336,7 @@ struct adreno_firmware {
 	unsigned int *fwvirt;
 	size_t size;
 	unsigned int version;
-	struct kgsl_memdesc *memdesc;
+	struct kgsl_memdesc memdesc;
 };
 
 /**
@@ -338,46 +373,6 @@ struct adreno_reglist {
 };
 
 /**
- * struct adreno_power_ops - Container for target specific power up/down
- * sequences
- */
-struct adreno_power_ops {
-	/**
-	 * @first_open: Target specific function triggered when first kgsl
-	 * instance is opened
-	 */
-	int (*first_open)(struct adreno_device *adreno_dev);
-	/**
-	 * @last_close: Target specific function triggered when last kgsl
-	 * instance is closed
-	 */
-	int (*last_close)(struct adreno_device *adreno_dev);
-	/**
-	 * @active_count_get: Target specific function to keep gpu from power
-	 * collapsing
-	 */
-	int (*active_count_get)(struct adreno_device *adreno_dev);
-	/**
-	 * @active_count_put: Target specific function to allow gpu to power
-	 * collapse
-	 */
-	void (*active_count_put)(struct adreno_device *adreno_dev);
-	/** @pm_suspend: Target specific function to suspend the driver */
-	int (*pm_suspend)(struct adreno_device *adreno_dev);
-	/** @pm_resume: Target specific function to resume the driver */
-	void (*pm_resume)(struct adreno_device *adreno_dev);
-	/**
-	 * @touch_wakeup: Target specific function to start gpu on touch event
-	 */
-	void (*touch_wakeup)(struct adreno_device *adreno_dev);
-	/** @gpu_clock_set: Target specific function to set gpu frequency */
-	int (*gpu_clock_set)(struct adreno_device *adreno_dev, u32 pwrlevel);
-	/** @gpu_bus_set: Target specific function to set gpu bandwidth */
-	int (*gpu_bus_set)(struct adreno_device *adreno_dev, int bus_level,
-		u32 ab);
-};
-
-/**
  * struct adreno_gpu_core - A specific GPU core definition
  * @gpurev: Unique GPU revision identifier
  * @core: Match for the core version of the GPU
@@ -387,23 +382,23 @@ struct adreno_power_ops {
  * @features: Common adreno features supported by this core
  * @gpudev: Pointer to the GPU family specific functions for this core
  * @gmem_size: Amount of binning memory (GMEM/OCMEM) to reserve for the core
+ * @busy_mask: mask to check if GPU is busy in RBBM_STATUS
  * @bus_width: Bytes transferred in 1 cycle
  */
 struct adreno_gpu_core {
 	enum adreno_gpurev gpurev;
 	unsigned int core, major, minor, patchid;
-	/**
-	 * @compatible: If specified, use the compatible string to match the
-	 * device
-	 */
-	const char *compatible;
 	unsigned long features;
-	const struct adreno_gpudev *gpudev;
-	const struct adreno_perfcounters *perfcounters;
+	struct adreno_gpudev *gpudev;
 	size_t gmem_size;
+	unsigned int busy_mask;
 	u32 bus_width;
-	/** @snapshot_size: Size of the static snapshot region in bytes */
-	u32 snapshot_size;
+};
+
+enum gpu_coresight_sources {
+	GPU_CORESIGHT_GX = 0,
+	GPU_CORESIGHT_CX = 1,
+	GPU_CORESIGHT_MAX,
 };
 
 /**
@@ -414,6 +409,9 @@ struct adreno_gpu_core {
  * @uche_gmem_base: Base address of GMEM for UCHE access
  * @cx_misc_len: Length of the CX MISC register block
  * @cx_misc_virt: Pointer where the CX MISC block is mapped
+ * @rscc_base: Base physical address of the RSCC
+ * @rscc_len: Length of the RSCC register block
+ * @rscc_virt: Pointer where RSCC block is mapped
  * @isense_base: Base physical address of isense block
  * @isense_len: Length of the isense register block
  * @isense_virt: Pointer where isense block is mapped
@@ -461,17 +459,21 @@ struct adreno_gpu_core {
  * @halt: Atomic variable to check whether the GPU is currently halted
  * @pending_irq_refcnt: Atomic variable to keep track of running IRQ handlers
  * @ctx_d_debugfs: Context debugfs node
+ * @pwrctrl_flag: Flag to hold adreno specific power attributes
  * @profile_buffer: Memdesc holding the drawobj profiling buffer
  * @profile_index: Index to store the start/stop ticks in the profiling
  * buffer
  * @pwrup_reglist: Memdesc holding the power up register list
  * which is used by CP during preemption and IFPC
+ * @lm_fw: The LM firmware handle
  * @lm_sequence: Pointer to the start of the register write sequence for LM
  * @lm_size: The dword size of the LM sequence
  * @lm_limit: limiting value for LM
  * @lm_threshold_count: register value for counter for lm threshold breakin
  * @lm_threshold_cross: number of current peaks exceeding threshold
+ * @lm_slope: Slope value in the fused register for LM
  * @ifpc_count: Number of times the GPU went into IFPC
+ * @speed_bin: Indicate which power level set to use
  * @highest_bank_bit: Value of the highest bank bit
  * @csdev: Pointer to a coresight device (if applicable)
  * @gpmu_throttle_counters - counteers for number of throttled clocks
@@ -483,6 +485,7 @@ struct adreno_gpu_core {
  * @gpuhtw_llc_slice: GPU pagetables system cache slice descriptor
  * @gpuhtw_llc_slice_enable: To enable the GPUHTW system cache slice or not
  * @zap_loaded: Used to track if zap was successfully loaded or not
+ * @soc_hw_rev: Indicate which SOC hardware revision to use
  */
 struct adreno_device {
 	struct kgsl_device dev;    /* Must be first field in this struct */
@@ -494,11 +497,12 @@ struct adreno_device {
 	void __iomem *cx_dbgc_virt;
 	unsigned int cx_misc_len;
 	void __iomem *cx_misc_virt;
+	unsigned long rscc_base;
+	unsigned int rscc_len;
+	void __iomem *rscc_virt;
 	unsigned long isense_base;
 	unsigned int isense_len;
 	void __iomem *isense_virt;
-	unsigned long gmu_wrapper_base;
-	void __iomem *gmu_wrapper_virt;
 	const struct adreno_gpu_core *gpucore;
 	struct adreno_firmware fw[2];
 	size_t gpmu_cmds_size;
@@ -510,12 +514,12 @@ struct adreno_device {
 	struct adreno_ringbuffer *prev_rb;
 	unsigned int fast_hang_detect;
 	unsigned long ft_policy;
-	bool long_ib_detect;
+	unsigned int long_ib_detect;
 	unsigned long ft_pf_policy;
 	bool cooperative_reset;
 	struct adreno_profile profile;
 	struct adreno_dispatcher dispatcher;
-	struct kgsl_memdesc *pwron_fixup;
+	struct kgsl_memdesc pwron_fixup;
 	unsigned int pwron_fixup_dwords;
 	struct work_struct input_work;
 	struct adreno_busy_data busy_data;
@@ -530,21 +534,12 @@ struct adreno_device {
 	atomic_t halt;
 	atomic_t pending_irq_refcnt;
 	struct dentry *ctx_d_debugfs;
-	/** @lm_enabled: True if limits management is enabled for this target */
-	bool lm_enabled;
-	/** @acd_enabled: True if acd is enabled for this target */
-	bool acd_enabled;
-	/** @hwcg_enabled: True if hardware clock gating is enabled */
-	bool hwcg_enabled;
-	/** @throttling_enabled: True if LM throttling is enabled on a5xx */
-	bool throttling_enabled;
-	/** @sptp_pc_enabled: True if SPTP power collapse is enabled on a5xx */
-	bool sptp_pc_enabled;
-	/** @bcl_enabled: True if BCL is enabled */
-	bool bcl_enabled;
-	struct kgsl_memdesc *profile_buffer;
+	unsigned long pwrctrl_flag;
+
+	struct kgsl_memdesc profile_buffer;
 	unsigned int profile_index;
-	struct kgsl_memdesc *pwrup_reglist;
+	struct kgsl_memdesc pwrup_reglist;
+	const struct firmware *lm_fw;
 	uint32_t *lm_sequence;
 	uint32_t lm_size;
 	struct adreno_preemption preempt;
@@ -553,12 +548,14 @@ struct adreno_device {
 	uint32_t lm_limit;
 	uint32_t lm_threshold_count;
 	uint32_t lm_threshold_cross;
+	u32 lm_slope;
 	uint32_t ifpc_count;
 
+	unsigned int speed_bin;
 	unsigned int highest_bank_bit;
 	unsigned int quirks;
 
-	struct coresight_device *csdev[2];
+	struct coresight_device *csdev[GPU_CORESIGHT_MAX];
 	uint32_t gpmu_throttle_counters[ADRENO_GPMU_THROTTLE_COUNTERS];
 	struct work_struct irq_storm_work;
 
@@ -570,18 +567,7 @@ struct adreno_device {
 	void *gpuhtw_llc_slice;
 	bool gpuhtw_llc_slice_enable;
 	unsigned int zap_loaded;
-	/**
-	 * @critpkts: Memory descriptor for 5xx critical packets if applicable
-	 */
-	struct kgsl_memdesc *critpkts;
-	/**
-	 * @critpkts: Memory descriptor for 5xx secure critical packets
-	 */
-	struct kgsl_memdesc *critpkts_secure;
-	/** @cp_init_cmds: A copy of the CP INIT commands */
-	const void *cp_init_cmds;
-	/** @irq_mask: The current interrupt mask for the GPU device */
-	u32 irq_mask;
+	unsigned int soc_hw_rev;
 	/*
 	 * @perfcounter: Flag to clear perfcounters across contexts and
 	 * controls perfcounter ioctl read
@@ -596,6 +582,8 @@ struct adreno_device {
  * after power collapse
  * @ADRENO_DEVICE_CORESIGHT - Set if the coresight (trace bus) registers should
  * be restored after power collapse
+ * @ADRENO_DEVICE_HANG_INTR - Set if the hang interrupt should be enabled for
+ * this target
  * @ADRENO_DEVICE_STARTED - Set if the device start sequence is in progress
  * @ADRENO_DEVICE_FAULT - Set if the device is currently in fault (and shouldn't
  * send any more commands to the ringbuffer)
@@ -614,6 +602,7 @@ enum adreno_device_flags {
 	ADRENO_DEVICE_PWRON_FIXUP = 1,
 	ADRENO_DEVICE_INITIALIZED = 2,
 	ADRENO_DEVICE_CORESIGHT = 3,
+	ADRENO_DEVICE_HANG_INTR = 4,
 	ADRENO_DEVICE_STARTED = 5,
 	ADRENO_DEVICE_FAULT = 6,
 	ADRENO_DEVICE_DRAWOBJ_PROFILE = 7,
@@ -652,13 +641,17 @@ struct adreno_drawobj_profile_entry {
  * and are indexed by the enumeration values defined in this enum
  */
 enum adreno_regs {
+	ADRENO_REG_CP_ME_RAM_WADDR,
 	ADRENO_REG_CP_ME_RAM_DATA,
+	ADRENO_REG_CP_PFP_UCODE_DATA,
+	ADRENO_REG_CP_PFP_UCODE_ADDR,
 	ADRENO_REG_CP_RB_BASE,
 	ADRENO_REG_CP_RB_BASE_HI,
 	ADRENO_REG_CP_RB_RPTR_ADDR_LO,
 	ADRENO_REG_CP_RB_RPTR_ADDR_HI,
 	ADRENO_REG_CP_RB_RPTR,
 	ADRENO_REG_CP_RB_WPTR,
+	ADRENO_REG_CP_CNTL,
 	ADRENO_REG_CP_ME_CNTL,
 	ADRENO_REG_CP_RB_CNTL,
 	ADRENO_REG_CP_IB1_BASE,
@@ -670,10 +663,15 @@ enum adreno_regs {
 	ADRENO_REG_CP_TIMESTAMP,
 	ADRENO_REG_CP_SCRATCH_REG6,
 	ADRENO_REG_CP_SCRATCH_REG7,
+	ADRENO_REG_CP_ME_RAM_RADDR,
 	ADRENO_REG_CP_ROQ_ADDR,
 	ADRENO_REG_CP_ROQ_DATA,
+	ADRENO_REG_CP_MERCIU_ADDR,
+	ADRENO_REG_CP_MERCIU_DATA,
+	ADRENO_REG_CP_MERCIU_DATA2,
 	ADRENO_REG_CP_MEQ_ADDR,
 	ADRENO_REG_CP_MEQ_DATA,
+	ADRENO_REG_CP_HW_FAULT,
 	ADRENO_REG_CP_PROTECT_STATUS,
 	ADRENO_REG_CP_PREEMPT,
 	ADRENO_REG_CP_PREEMPT_DEBUG,
@@ -690,6 +688,7 @@ enum adreno_regs {
 	ADRENO_REG_CP_PREEMPT_LEVEL_STATUS,
 	ADRENO_REG_RBBM_STATUS,
 	ADRENO_REG_RBBM_STATUS3,
+	ADRENO_REG_RBBM_PERFCTR_CTL,
 	ADRENO_REG_RBBM_PERFCTR_LOAD_CMD0,
 	ADRENO_REG_RBBM_PERFCTR_LOAD_CMD1,
 	ADRENO_REG_RBBM_PERFCTR_LOAD_CMD2,
@@ -698,30 +697,86 @@ enum adreno_regs {
 	ADRENO_REG_RBBM_INT_0_MASK,
 	ADRENO_REG_RBBM_INT_0_STATUS,
 	ADRENO_REG_RBBM_PM_OVERRIDE2,
+	ADRENO_REG_RBBM_INT_CLEAR_CMD,
 	ADRENO_REG_RBBM_SW_RESET_CMD,
+	ADRENO_REG_RBBM_BLOCK_SW_RESET_CMD,
+	ADRENO_REG_RBBM_BLOCK_SW_RESET_CMD2,
 	ADRENO_REG_RBBM_CLOCK_CTL,
+	ADRENO_REG_VPC_DEBUG_RAM_SEL,
+	ADRENO_REG_VPC_DEBUG_RAM_READ,
 	ADRENO_REG_PA_SC_AA_CONFIG,
 	ADRENO_REG_SQ_GPR_MANAGEMENT,
 	ADRENO_REG_SQ_INST_STORE_MANAGEMENT,
 	ADRENO_REG_TP0_CHICKEN,
+	ADRENO_REG_RBBM_RBBM_CTL,
 	ADRENO_REG_UCHE_INVALIDATE0,
 	ADRENO_REG_UCHE_INVALIDATE1,
 	ADRENO_REG_RBBM_PERFCTR_RBBM_0_LO,
 	ADRENO_REG_RBBM_PERFCTR_RBBM_0_HI,
 	ADRENO_REG_RBBM_PERFCTR_LOAD_VALUE_LO,
 	ADRENO_REG_RBBM_PERFCTR_LOAD_VALUE_HI,
+	ADRENO_REG_RBBM_SECVID_TRUST_CONTROL,
+	ADRENO_REG_RBBM_ALWAYSON_COUNTER_LO,
+	ADRENO_REG_RBBM_ALWAYSON_COUNTER_HI,
+	ADRENO_REG_RBBM_SECVID_TRUST_CONFIG,
+	ADRENO_REG_RBBM_SECVID_TSB_CONTROL,
+	ADRENO_REG_RBBM_SECVID_TSB_TRUSTED_BASE,
+	ADRENO_REG_RBBM_SECVID_TSB_TRUSTED_BASE_HI,
+	ADRENO_REG_RBBM_SECVID_TSB_TRUSTED_SIZE,
+	ADRENO_REG_RBBM_GPR0_CNTL,
+	ADRENO_REG_RBBM_GBIF_HALT,
+	ADRENO_REG_RBBM_GBIF_HALT_ACK,
+	ADRENO_REG_RBBM_VBIF_GX_RESET_STATUS,
+	ADRENO_REG_VBIF_XIN_HALT_CTRL0,
+	ADRENO_REG_VBIF_XIN_HALT_CTRL1,
 	ADRENO_REG_VBIF_VERSION,
+	ADRENO_REG_GBIF_HALT,
+	ADRENO_REG_GBIF_HALT_ACK,
+	ADRENO_REG_GMU_AO_AHB_FENCE_CTRL,
+	ADRENO_REG_GMU_AO_INTERRUPT_EN,
+	ADRENO_REG_GMU_AO_HOST_INTERRUPT_CLR,
+	ADRENO_REG_GMU_AO_HOST_INTERRUPT_STATUS,
 	ADRENO_REG_GMU_AO_HOST_INTERRUPT_MASK,
+	ADRENO_REG_GMU_PWR_COL_KEEPALIVE,
 	ADRENO_REG_GMU_AHB_FENCE_STATUS,
+	ADRENO_REG_GMU_RPMH_POWER_STATE,
+	ADRENO_REG_GMU_HFI_CTRL_STATUS,
+	ADRENO_REG_GMU_HFI_VERSION_INFO,
+	ADRENO_REG_GMU_HFI_SFR_ADDR,
+	ADRENO_REG_GMU_GMU2HOST_INTR_CLR,
+	ADRENO_REG_GMU_GMU2HOST_INTR_INFO,
 	ADRENO_REG_GMU_GMU2HOST_INTR_MASK,
+	ADRENO_REG_GMU_HOST2GMU_INTR_SET,
+	ADRENO_REG_GMU_HOST2GMU_INTR_CLR,
+	ADRENO_REG_GMU_HOST2GMU_INTR_RAW_INFO,
+	ADRENO_REG_GMU_NMI_CONTROL_STATUS,
+	ADRENO_REG_GMU_CM3_CFG,
+	ADRENO_REG_GMU_RBBM_INT_UNMASKED_STATUS,
 	ADRENO_REG_GPMU_POWER_COUNTER_ENABLE,
-	ADRENO_REG_GMU_AO_RBBM_INT_UNMASKED_STATUS,
 	ADRENO_REG_REGISTER_MAX,
+};
+
+enum adreno_int_bits {
+	ADRENO_INT_RBBM_AHB_ERROR,
+	ADRENO_INT_BITS_MAX,
+};
+
+/**
+ * adreno_reg_offsets: Holds array of register offsets
+ * @offsets: Offset array of size defined by enum adreno_regs
+ * @offset_0: This is the index of the register in offset array whose value
+ * is 0. 0 is a valid register offset and during initialization of the
+ * offset array we need to know if an offset value is correctly defined to 0
+ */
+struct adreno_reg_offsets {
+	unsigned int *const offsets;
+	enum adreno_regs offset_0;
 };
 
 #define ADRENO_REG_UNUSED	0xFFFFFFFF
 #define ADRENO_REG_SKIP	0xFFFFFFFE
 #define ADRENO_REG_DEFINE(_offset, _reg)[_offset] = _reg
+#define ADRENO_INT_DEFINE(_offset, _val) ADRENO_REG_DEFINE(_offset, _val)
 
 /*
  * struct adreno_vbif_snapshot_registers - Holds an array of vbif registers
@@ -738,10 +793,62 @@ struct adreno_vbif_snapshot_registers {
 	const int count;
 };
 
+/**
+ * struct adreno_coresight_register - Definition for a coresight (tracebus)
+ * debug register
+ * @offset: Offset of the debug register in the KGSL mmio region
+ * @initial: Default value to write when coresight is enabled
+ * @value: Current shadow value of the register (to be reprogrammed after power
+ * collapse)
+ */
+struct adreno_coresight_register {
+	unsigned int offset;
+	unsigned int initial;
+	unsigned int value;
+};
+
+struct adreno_coresight_attr {
+	struct device_attribute attr;
+	struct adreno_coresight_register *reg;
+};
+
+ssize_t adreno_coresight_show_register(struct device *device,
+		struct device_attribute *attr, char *buf);
+
+ssize_t adreno_coresight_store_register(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t size);
+
+#define ADRENO_CORESIGHT_ATTR(_attrname, _reg) \
+	struct adreno_coresight_attr coresight_attr_##_attrname  = { \
+		__ATTR(_attrname, 0644, \
+		adreno_coresight_show_register, \
+		adreno_coresight_store_register), \
+		(_reg), }
+
+/**
+ * struct adreno_coresight - GPU specific coresight definition
+ * @registers - Array of GPU specific registers to configure trace bus output
+ * @count - Number of registers in the array
+ * @groups - Pointer to an attribute list of control files
+ * @atid - The unique ATID value of the coresight device
+ */
+struct adreno_coresight {
+	struct adreno_coresight_register *registers;
+	unsigned int count;
+	const struct attribute_group **groups;
+	unsigned int atid;
+};
+
+
 struct adreno_irq_funcs {
 	void (*func)(struct adreno_device *adreno_dev, int mask);
 };
 #define ADRENO_IRQ_CALLBACK(_c) { .func = _c }
+
+struct adreno_irq {
+	unsigned int mask;
+	struct adreno_irq_funcs *funcs;
+};
 
 /*
  * struct adreno_debugbus_block - Holds info about debug buses of a chip
@@ -751,6 +858,35 @@ struct adreno_irq_funcs {
 struct adreno_debugbus_block {
 	unsigned int block_id;
 	unsigned int dwords;
+};
+
+/*
+ * struct adreno_snapshot_section_sizes - Structure holding the size of
+ * different sections dumped during device snapshot
+ * @cp_pfp: CP PFP data section size
+ * @cp_me: CP ME data section size
+ * @vpc_mem: VPC memory section size
+ * @cp_meq: CP MEQ size
+ * @shader_mem: Size of shader memory of 1 shader section
+ * @cp_merciu: CP MERCIU size
+ * @roq: ROQ size
+ */
+struct adreno_snapshot_sizes {
+	int cp_pfp;
+	int cp_me;
+	int vpc_mem;
+	int cp_meq;
+	int shader_mem;
+	int cp_merciu;
+	int roq;
+};
+
+/*
+ * struct adreno_snapshot_data - Holds data used in snapshot
+ * @sect_sizes: Has sections sizes
+ */
+struct adreno_snapshot_data {
+	struct adreno_snapshot_sizes *sect_sizes;
 };
 
 enum adreno_cp_marker_type {
@@ -765,22 +901,35 @@ struct adreno_gpudev {
 	 * These registers are in a different location on different devices,
 	 * so define them in the structure and use them as variables.
 	 */
-	unsigned int *const reg_offsets;
+	const struct adreno_reg_offsets *reg_offsets;
+	unsigned int *const int_bits;
 	const struct adreno_ft_perf_counters *ft_perf_counters;
 	unsigned int ft_perf_counters_count;
 
-	struct adreno_coresight *coresight[2];
+	struct adreno_perfcounters *perfcounters;
+	const struct adreno_invalid_countables *invalid_countables;
+	struct adreno_snapshot_data *snapshot_data;
 
+	struct adreno_coresight *coresight[GPU_CORESIGHT_MAX];
+
+	struct adreno_irq *irq;
+	int num_prio_levels;
+	int cp_rb_cntl;
+	unsigned int vbif_xin_halt_ctrl0_mask;
+	unsigned int gbif_client_halt_mask;
+	unsigned int gbif_arb_halt_mask;
+	unsigned int gbif_gx_halt_mask;
 	/* GPU specific function hooks */
-	int (*probe)(struct platform_device *pdev, u32 chipid,
-		const struct adreno_gpu_core *gpucore);
+	void (*irq_trace)(struct adreno_device *adreno_dev,
+				unsigned int status);
 	void (*snapshot)(struct adreno_device *adreno_dev,
 				struct kgsl_snapshot *snapshot);
-	irqreturn_t (*irq_handler)(struct adreno_device *adreno_dev);
-	int (*init)(struct adreno_device *adreno_dev);
+	void (*platform_setup)(struct adreno_device *adreno_dev);
+	void (*init)(struct adreno_device *adreno_dev);
 	void (*remove)(struct adreno_device *adreno_dev);
 	int (*rb_start)(struct adreno_device *adreno_dev);
 	int (*microcode_read)(struct adreno_device *adreno_dev);
+	void (*perfcounter_init)(struct adreno_device *adreno_dev);
 	void (*start)(struct adreno_device *adreno_dev);
 	bool (*is_sptp_idle)(struct adreno_device *adreno_dev);
 	int (*regulator_enable)(struct adreno_device *adreno_dev);
@@ -803,31 +952,30 @@ struct adreno_gpudev {
 				struct adreno_device *adreno_dev,
 				unsigned int *cmds);
 	int (*preemption_init)(struct adreno_device *adreno_dev);
+	void (*preemption_close)(struct adreno_device *adreno_dev);
 	void (*preemption_schedule)(struct adreno_device *adreno_dev);
 	int (*preemption_context_init)(struct kgsl_context *context);
-	void (*context_detach)(struct adreno_context *drawctxt);
+	void (*preemption_context_destroy)(struct kgsl_context *context);
+	void (*enable_64bit)(struct adreno_device *adreno_dev);
 	void (*clk_set_options)(struct adreno_device *adreno_dev,
 				const char *name, struct clk *clk, bool on);
+	void (*llc_configure_gpu_scid)(struct adreno_device *adreno_dev);
+	void (*llc_configure_gpuhtw_scid)(struct adreno_device *adreno_dev);
+	void (*llc_enable_overrides)(struct adreno_device *adreno_dev);
 	void (*pre_reset)(struct adreno_device *adreno_dev);
 	void (*gpu_keepalive)(struct adreno_device *adreno_dev,
 			bool state);
 	bool (*hw_isidle)(struct adreno_device *adreno_dev);
 	const char *(*iommu_fault_block)(struct kgsl_device *device,
 				unsigned int fsynr1);
-	int (*reset)(struct kgsl_device *device);
+	int (*reset)(struct kgsl_device *device, int fault);
+	int (*soft_reset)(struct adreno_device *adreno_dev);
 	bool (*sptprac_is_on)(struct adreno_device *adreno_dev);
 	unsigned int (*ccu_invalidate)(struct adreno_device *adreno_dev,
 				unsigned int *cmds);
-	/** @read_alwayson: Return the current value of the alwayson counter */
-	u64 (*read_alwayson)(struct adreno_device *adreno_dev);
-	/**
-	 * @power_ops: Target specific function pointers to power up/down the
-	 * gpu
-	 */
-	const struct adreno_power_ops *power_ops;
-	int (*clear_pending_transactions)(struct adreno_device *adreno_dev);
-	void (*deassert_gbif_halt)(struct adreno_device *adreno_dev);
-	void (*regulator_disable_poll)(struct kgsl_device *device);
+	int (*perfcounter_update)(struct adreno_device *adreno_dev,
+				struct adreno_perfcount_register *reg,
+				bool update_reg);
 };
 
 /**
@@ -843,13 +991,13 @@ struct adreno_gpudev {
  */
 enum kgsl_ft_policy_bits {
 	KGSL_FT_OFF = 0,
-	KGSL_FT_REPLAY,
-	KGSL_FT_SKIPIB,
-	KGSL_FT_SKIPFRAME,
-	KGSL_FT_DISABLE,
-	KGSL_FT_TEMP_DISABLE,
-	KGSL_FT_THROTTLE,
-	KGSL_FT_SKIPCMD,
+	KGSL_FT_REPLAY = 1,
+	KGSL_FT_SKIPIB = 2,
+	KGSL_FT_SKIPFRAME = 3,
+	KGSL_FT_DISABLE = 4,
+	KGSL_FT_TEMP_DISABLE = 5,
+	KGSL_FT_THROTTLE = 6,
+	KGSL_FT_SKIPCMD = 7,
 	/* KGSL_FT_MAX_BITS is used to calculate the mask */
 	KGSL_FT_MAX_BITS,
 	/* Internal bits - set during GFT */
@@ -858,6 +1006,21 @@ enum kgsl_ft_policy_bits {
 };
 
 #define KGSL_FT_POLICY_MASK GENMASK(KGSL_FT_MAX_BITS - 1, 0)
+
+#define  KGSL_FT_DEFAULT_POLICY \
+	(BIT(KGSL_FT_REPLAY) | \
+	 BIT(KGSL_FT_SKIPCMD) | \
+	 BIT(KGSL_FT_THROTTLE))
+
+#define ADRENO_FT_TYPES \
+	{ BIT(KGSL_FT_OFF), "off" }, \
+	{ BIT(KGSL_FT_REPLAY), "replay" }, \
+	{ BIT(KGSL_FT_SKIPIB), "skipib" }, \
+	{ BIT(KGSL_FT_SKIPFRAME), "skipframe" }, \
+	{ BIT(KGSL_FT_DISABLE), "disable" }, \
+	{ BIT(KGSL_FT_TEMP_DISABLE), "temp" }, \
+	{ BIT(KGSL_FT_THROTTLE), "throttle"}, \
+	{ BIT(KGSL_FT_SKIPCMD), "skipcmd" }
 
 /**
  * enum kgsl_ft_pagefault_policy_bits - KGSL pagefault policy bits
@@ -889,24 +1052,19 @@ struct adreno_ft_perf_counters {
 	unsigned int countable;
 };
 
-extern const struct adreno_power_ops adreno_power_operations;
 extern unsigned int *adreno_ft_regs;
 extern unsigned int adreno_ft_regs_num;
 extern unsigned int *adreno_ft_regs_val;
 
-extern const struct adreno_gpudev adreno_a3xx_gpudev;
-extern const struct adreno_gpudev adreno_a5xx_gpudev;
-extern const struct adreno_gpudev adreno_a6xx_gpudev;
-extern const struct adreno_gpudev adreno_a6xx_gmu_gpudev;
-extern const struct adreno_gpudev adreno_a6xx_rgmu_gpudev;
-extern const struct adreno_gpudev adreno_a619_holi_gpudev;
-extern const struct adreno_gpudev adreno_a630_gpudev;
-extern const struct adreno_gpudev adreno_a6xx_hwsched_gpudev;
+extern struct adreno_gpudev adreno_a3xx_gpudev;
+extern struct adreno_gpudev adreno_a5xx_gpudev;
+extern struct adreno_gpudev adreno_a6xx_gpudev;
 
 extern int adreno_wake_nice;
 extern unsigned int adreno_wake_timeout;
 
 int adreno_start(struct kgsl_device *device, int priority);
+int adreno_soft_reset(struct kgsl_device *device);
 long adreno_ioctl(struct kgsl_device_private *dev_priv,
 		unsigned int cmd, unsigned long arg);
 
@@ -914,19 +1072,14 @@ long adreno_ioctl_helper(struct kgsl_device_private *dev_priv,
 		unsigned int cmd, unsigned long arg,
 		const struct kgsl_ioctl *cmds, int len);
 
-/*
- * adreno_switch_to_unsecure_mode - Execute a zap shader
- * @adreno_dev: An Adreno GPU handle
- * @rb: The ringbuffer to execute on
- *
- * Execute the zap shader from the CP to take the GPU out of secure mode.
- * Return: 0 on success or negative on failure
- */
-int adreno_switch_to_unsecure_mode(struct adreno_device *adreno_dev,
-				struct adreno_ringbuffer *rb);
-
+int a5xx_critical_packet_submit(struct adreno_device *adreno_dev,
+		struct adreno_ringbuffer *rb);
+int adreno_set_unsecured_mode(struct adreno_device *adreno_dev,
+		struct adreno_ringbuffer *rb);
+void adreno_spin_idle_debug(struct adreno_device *adreno_dev, const char *str);
 int adreno_spin_idle(struct adreno_device *device, unsigned int timeout);
 int adreno_idle(struct kgsl_device *device);
+bool adreno_isidle(struct kgsl_device *device);
 
 int adreno_set_constraint(struct kgsl_device *device,
 				struct kgsl_context *context,
@@ -941,6 +1094,15 @@ int adreno_reset(struct kgsl_device *device, int fault);
 void adreno_fault_skipcmd_detached(struct adreno_device *adreno_dev,
 					 struct adreno_context *drawctxt,
 					 struct kgsl_drawobj *drawobj);
+
+int adreno_coresight_init(struct adreno_device *adreno_dev);
+
+void adreno_coresight_start(struct adreno_device *adreno_dev);
+void adreno_coresight_stop(struct adreno_device *adreno_dev);
+
+void adreno_coresight_remove(struct adreno_device *adreno_dev);
+
+bool adreno_hw_isidle(struct adreno_device *adreno_dev);
 
 void adreno_fault_detect_start(struct adreno_device *adreno_dev);
 void adreno_fault_detect_stop(struct adreno_device *adreno_dev);
@@ -959,9 +1121,11 @@ long adreno_ioctl_perfcounter_get(struct kgsl_device_private *dev_priv,
 long adreno_ioctl_perfcounter_put(struct kgsl_device_private *dev_priv,
 	unsigned int cmd, void *data);
 
-int adreno_efuse_map(struct platform_device *pdev);
-int adreno_efuse_read_u32(unsigned int offset, unsigned int *val);
-void adreno_efuse_unmap(void);
+int adreno_efuse_map(struct adreno_device *adreno_dev);
+int adreno_efuse_read_u32(struct adreno_device *adreno_dev, unsigned int offset,
+		unsigned int *val);
+void adreno_efuse_unmap(struct adreno_device *adreno_dev);
+void adreno_efuse_speed_bin_array(struct adreno_device *adreno_dev);
 
 bool adreno_is_cx_dbgc_register(struct kgsl_device *device,
 		unsigned int offset);
@@ -976,40 +1140,12 @@ void adreno_cx_misc_regwrite(struct adreno_device *adreno_dev,
 void adreno_cx_misc_regrmw(struct adreno_device *adreno_dev,
 		unsigned int offsetwords,
 		unsigned int mask, unsigned int bits);
+void adreno_rscc_regread(struct adreno_device *adreno_dev,
+		unsigned int offsetwords, unsigned int *value);
 void adreno_isense_regread(struct adreno_device *adreno_dev,
 		unsigned int offsetwords, unsigned int *value);
+u32 adreno_get_ucode_version(const u32 *data);
 
-/**
- * adreno_irq_pending - Return true if an interrupt is pending
- * @adreno_dev: An Adreno GPU device handle
- *
- * Returns: true if interrupts are pending on the device
- */
-bool adreno_irq_pending(struct adreno_device *adreno_dev);
-
-/**
- * adreno_active_count_get - Wrapper for target specific active count get
- * @adreno_dev: pointer to the adreno device
- *
- * Increase the active count for the KGSL device and execute slumber exit
- * sequence if this is the first reference. Code paths that need to touch the
- * hardware or wait for the hardware to complete an operation must hold an
- * active count reference until they are finished. The device mutex must be held
- * while calling this function.
- *
- * Return: 0 on success or negative error on failure to wake up the device
- */
-int adreno_active_count_get(struct adreno_device *adreno_dev);
-
-/**
- * adreno_active_count_put - Wrapper for target specific active count put
- * @adreno_dev: pointer to the adreno device
- *
- * Decrease the active or the KGSL device and schedule the idle thread to
- * execute the slumber sequence if there are no remaining references. The
- * device mutex must be held while calling this function.
- */
-void adreno_active_count_put(struct adreno_device *adreno_dev);
 
 #define ADRENO_TARGET(_name, _id) \
 static inline int adreno_is_##_name(struct adreno_device *adreno_dev) \
@@ -1033,6 +1169,7 @@ static inline int adreno_is_a5xx(struct adreno_device *adreno_dev)
 			ADRENO_GPUREV(adreno_dev) < 600;
 }
 
+ADRENO_TARGET(a504, ADRENO_REV_A504)
 ADRENO_TARGET(a505, ADRENO_REV_A505)
 ADRENO_TARGET(a506, ADRENO_REV_A506)
 ADRENO_TARGET(a508, ADRENO_REV_A508)
@@ -1053,30 +1190,17 @@ static inline int adreno_is_a530v3(struct adreno_device *adreno_dev)
 		(ADRENO_CHIPID_PATCH(adreno_dev->chipid) == 2);
 }
 
-static inline int adreno_is_a505_or_a506(struct adreno_device *adreno_dev)
+static inline int adreno_is_a504_to_a506(struct adreno_device *adreno_dev)
 {
-	return ADRENO_GPUREV(adreno_dev) >= 505 &&
+	return ADRENO_GPUREV(adreno_dev) >= 504 &&
 			ADRENO_GPUREV(adreno_dev) <= 506;
 }
 
 static inline int adreno_is_a6xx(struct adreno_device *adreno_dev)
 {
-	return ADRENO_GPUREV(adreno_dev) >= 600 &&
-			ADRENO_GPUREV(adreno_dev) <= 702;
-}
+	int rev = ADRENO_GPUREV(adreno_dev);
 
-static inline int adreno_is_a642(struct adreno_device *adreno_dev)
-{
-	return (adreno_dev->gpucore->compatible &&
-		!strcmp(adreno_dev->gpucore->compatible,
-		"qcom,adreno-gpu-a642"));
-}
-
-static inline int adreno_is_a642l(struct adreno_device *adreno_dev)
-{
-	return (adreno_dev->gpucore->compatible &&
-		!strcmp(adreno_dev->gpucore->compatible,
-		"qcom,adreno-gpu-a642l"));
+	return (rev >= 600 && rev < 700) || (rev == 702);
 }
 
 ADRENO_TARGET(a610, ADRENO_REV_A610)
@@ -1086,19 +1210,9 @@ ADRENO_TARGET(a619, ADRENO_REV_A619)
 ADRENO_TARGET(a620, ADRENO_REV_A620)
 ADRENO_TARGET(a630, ADRENO_REV_A630)
 ADRENO_TARGET(a640, ADRENO_REV_A640)
-ADRENO_TARGET(a643, ADRENO_REV_A643)
 ADRENO_TARGET(a650, ADRENO_REV_A650)
 ADRENO_TARGET(a680, ADRENO_REV_A680)
 ADRENO_TARGET(a702, ADRENO_REV_A702)
-
-/* A642, A642L and A643 are derived from A660 and shares same logic */
-static inline int adreno_is_a660(struct adreno_device *adreno_dev)
-{
-	unsigned int rev = ADRENO_GPUREV(adreno_dev);
-
-	return (rev == ADRENO_REV_A660 || adreno_is_a642(adreno_dev) ||
-		adreno_is_a642l(adreno_dev) || adreno_is_a643(adreno_dev));
-}
 
 /*
  * All the derived chipsets from A615 needs to be added to this
@@ -1126,23 +1240,15 @@ static inline int adreno_is_a640_family(struct adreno_device *adreno_dev)
 /*
  * Derived GPUs from A650 needs to be added to this list.
  * A650 is derived from A640 but register specs has been
- * changed hence do not belongs to A640 family. A620, A642,
- * A642L, A660, A690 follows the register specs of A650.
+ * changed hence do not belongs to A640 family. A620,
+ * A660, A690 follows the register specs of A650.
  *
  */
 static inline int adreno_is_a650_family(struct adreno_device *adreno_dev)
 {
 	unsigned int rev = ADRENO_GPUREV(adreno_dev);
 
-	return (rev == ADRENO_REV_A650 || rev == ADRENO_REV_A620 ||
-		rev == ADRENO_REV_A660 || adreno_is_a642(adreno_dev) ||
-		adreno_is_a642l(adreno_dev) || rev == ADRENO_REV_A643);
-}
-
-static inline int adreno_is_a619_holi(struct adreno_device *adreno_dev)
-{
-	return of_device_is_compatible(adreno_dev->dev.pdev->dev.of_node,
-		"qcom,adreno-gpu-a619-holi");
+	return (rev == ADRENO_REV_A650 || rev == ADRENO_REV_A620);
 }
 
 static inline int adreno_is_a620v1(struct adreno_device *adreno_dev)
@@ -1165,10 +1271,10 @@ static inline int adreno_is_a640v2(struct adreno_device *adreno_dev)
 static inline bool adreno_checkreg_off(struct adreno_device *adreno_dev,
 					enum adreno_regs offset_name)
 {
-	const struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
+	struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
 
 	if (offset_name >= ADRENO_REG_REGISTER_MAX ||
-		gpudev->reg_offsets[offset_name] == ADRENO_REG_UNUSED)
+		gpudev->reg_offsets->offsets[offset_name] == ADRENO_REG_UNUSED)
 		return false;
 
 	/*
@@ -1179,7 +1285,7 @@ static inline bool adreno_checkreg_off(struct adreno_device *adreno_dev,
 	 * Common programming programs 64bit register but upper 32 bits
 	 * are skipped in a3xx using ADRENO_REG_SKIP.
 	 */
-	if (gpudev->reg_offsets[offset_name] == ADRENO_REG_SKIP)
+	if (gpudev->reg_offsets->offsets[offset_name] == ADRENO_REG_SKIP)
 		return false;
 
 	return true;
@@ -1195,11 +1301,11 @@ static inline bool adreno_checkreg_off(struct adreno_device *adreno_dev,
 static inline void adreno_readreg(struct adreno_device *adreno_dev,
 				enum adreno_regs offset_name, unsigned int *val)
 {
-	const struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
+	struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
 
 	if (adreno_checkreg_off(adreno_dev, offset_name))
 		kgsl_regread(KGSL_DEVICE(adreno_dev),
-				gpudev->reg_offsets[offset_name], val);
+				gpudev->reg_offsets->offsets[offset_name], val);
 	else
 		*val = 0;
 }
@@ -1214,11 +1320,11 @@ static inline void adreno_readreg(struct adreno_device *adreno_dev,
 static inline void adreno_writereg(struct adreno_device *adreno_dev,
 				enum adreno_regs offset_name, unsigned int val)
 {
-	const struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
+	struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
 
 	if (adreno_checkreg_off(adreno_dev, offset_name))
 		kgsl_regwrite(KGSL_DEVICE(adreno_dev),
-				gpudev->reg_offsets[offset_name], val);
+				gpudev->reg_offsets->offsets[offset_name], val);
 }
 
 /*
@@ -1230,11 +1336,11 @@ static inline void adreno_writereg(struct adreno_device *adreno_dev,
 static inline unsigned int adreno_getreg(struct adreno_device *adreno_dev,
 				enum adreno_regs offset_name)
 {
-	const struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
+	struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
 
 	if (!adreno_checkreg_off(adreno_dev, offset_name))
 		return ADRENO_REG_REGISTER_MAX;
-	return gpudev->reg_offsets[offset_name];
+	return gpudev->reg_offsets->offsets[offset_name];
 }
 
 /*
@@ -1247,11 +1353,11 @@ static inline unsigned int adreno_getreg(struct adreno_device *adreno_dev,
 static inline void adreno_read_gmureg(struct adreno_device *adreno_dev,
 				enum adreno_regs offset_name, unsigned int *val)
 {
-	const struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
+	struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
 
 	if (adreno_checkreg_off(adreno_dev, offset_name))
 		gmu_core_regread(KGSL_DEVICE(adreno_dev),
-				gpudev->reg_offsets[offset_name], val);
+				gpudev->reg_offsets->offsets[offset_name], val);
 	else
 		*val = 0;
 }
@@ -1266,30 +1372,29 @@ static inline void adreno_read_gmureg(struct adreno_device *adreno_dev,
 static inline void adreno_write_gmureg(struct adreno_device *adreno_dev,
 				enum adreno_regs offset_name, unsigned int val)
 {
-	const struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
+	struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
 
 	if (adreno_checkreg_off(adreno_dev, offset_name))
 		gmu_core_regwrite(KGSL_DEVICE(adreno_dev),
-				gpudev->reg_offsets[offset_name], val);
+				gpudev->reg_offsets->offsets[offset_name], val);
 }
 
-/**
- * adreno_read_gmu_wrapper() - Read a GMU wrapper register
- * @adreno_dev: Pointer to the the adreno device
- * @offsetwords: Offset of the wrapper register
- * @val: Register value read is placed here
+/*
+ * adreno_get_int() - Returns the offset value of an interrupt bit from
+ * the interrupt bit array in the gpudev node
+ * @adreno_dev:		Pointer to the the adreno device
+ * @bit_name:		The interrupt bit enum whose bit is returned
  */
-void adreno_read_gmu_wrapper(struct adreno_device *adreno_dev,
-	u32 offsetwords, u32 *val);
+static inline unsigned int adreno_get_int(struct adreno_device *adreno_dev,
+				enum adreno_int_bits bit_name)
+{
+	struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
 
-/**
- * adreno_write_gmu_wrapper() - write on a GMU wrapper register
- * @adreno_dev: Pointer to the the adreno device
- * @offsetwords: Offset of the wrapper register
- * @val: value to write on wrapper register
- */
-void adreno_write_gmu_wrapper(struct adreno_device *adreno_dev,
-	u32 offsetwords, u32 value);
+	if (bit_name >= ADRENO_INT_BITS_MAX)
+		return -ERANGE;
+
+	return gpudev->int_bits[bit_name];
+}
 
 /**
  * adreno_gpu_fault() - Return the current state of the GPU
@@ -1406,9 +1511,7 @@ void adreno_context_debugfs_init(struct adreno_device *adreno_dev,
 static inline void adreno_debugfs_init(struct adreno_device *adreno_dev) { }
 static inline void adreno_context_debugfs_init(struct adreno_device *device,
 						struct adreno_context *context)
-{
-	context->debug_root = NULL;
-}
+						{ }
 #endif
 
 /**
@@ -1555,44 +1658,49 @@ static inline bool adreno_long_ib_detect(struct adreno_device *adreno_dev)
 		!test_bit(ADRENO_DEVICE_ISDB_ENABLED, &adreno_dev->priv);
 }
 
-/**
- * adreno_support_64bit - Return true if the GPU supports 64 bit addressing
- * @adreno_dev: An Adreno GPU device handle
- *
- * Return: True if the device supports 64 bit addressing
+/*
+ * adreno_support_64bit() - Check the feature flag only if it is in
+ * 64bit kernel otherwise return false
+ * adreno_dev: The adreno device
  */
+#if BITS_PER_LONG == 64
 static inline bool adreno_support_64bit(struct adreno_device *adreno_dev)
 {
-	/*
-	 * The IOMMU API takes a unsigned long for the iova so we can't support
-	 * 64 bit addresses when the kernel is in 32 bit mode even if we wanted
-	 * so we need to check that we are using a5xx or newer and that the
-	 * unsigned long is big enough for our purposes.
-	 */
-	return (BITS_PER_LONG > 32 && ADRENO_GPUREV(adreno_dev) >= 500);
+	return ADRENO_FEATURE(adreno_dev, ADRENO_64BIT);
 }
+#else
+static inline bool adreno_support_64bit(struct adreno_device *adreno_dev)
+{
+	return false;
+}
+#endif /*BITS_PER_LONG*/
 
 static inline void adreno_ringbuffer_set_global(
 		struct adreno_device *adreno_dev, int name)
 {
-	kgsl_sharedmem_writel(adreno_dev->ringbuffers[0].pagetable_desc,
+	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+
+	kgsl_sharedmem_writel(device,
+		&adreno_dev->ringbuffers[0].pagetable_desc,
 		PT_INFO_OFFSET(current_global_ptname), name);
 }
 
 static inline void adreno_ringbuffer_set_pagetable(struct adreno_ringbuffer *rb,
 		struct kgsl_pagetable *pt)
 {
+	struct adreno_device *adreno_dev = ADRENO_RB_DEVICE(rb);
+	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	unsigned long flags;
 
 	spin_lock_irqsave(&rb->preempt_lock, flags);
 
-	kgsl_sharedmem_writel(rb->pagetable_desc,
+	kgsl_sharedmem_writel(device, &rb->pagetable_desc,
 		PT_INFO_OFFSET(current_rb_ptname), pt->name);
 
-	kgsl_sharedmem_writeq(rb->pagetable_desc,
+	kgsl_sharedmem_writeq(device, &rb->pagetable_desc,
 		PT_INFO_OFFSET(ttbr0), kgsl_mmu_pagetable_get_ttbr0(pt));
 
-	kgsl_sharedmem_writel(rb->pagetable_desc,
+	kgsl_sharedmem_writel(device, &rb->pagetable_desc,
 		PT_INFO_OFFSET(contextidr),
 		kgsl_mmu_pagetable_get_contextidr(pt));
 
@@ -1660,28 +1768,28 @@ static inline unsigned int counter_delta(struct kgsl_device *device,
 	return ret;
 }
 
-static inline int adreno_perfcntr_active_oob_get(
-	struct adreno_device *adreno_dev)
+static inline int adreno_perfcntr_active_oob_get(struct kgsl_device *device)
 {
-	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-	int ret = adreno_active_count_get(adreno_dev);
+	int ret = kgsl_active_count_get(device);
 
 	if (!ret) {
 		ret = gmu_core_dev_oob_set(device, oob_perfcntr);
-		if (ret)
-			adreno_active_count_put(adreno_dev);
+		if (ret) {
+			gmu_core_snapshot(device);
+			adreno_set_gpu_fault(ADRENO_DEVICE(device),
+				ADRENO_GMU_FAULT_SKIP_SNAPSHOT);
+			adreno_dispatcher_schedule(device);
+			kgsl_active_count_put(device);
+		}
 	}
 
 	return ret;
 }
 
-static inline void adreno_perfcntr_active_oob_put(
-	struct adreno_device *adreno_dev)
+static inline void adreno_perfcntr_active_oob_put(struct kgsl_device *device)
 {
-	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-
 	gmu_core_dev_oob_clear(device, oob_perfcntr);
-	adreno_active_count_put(adreno_dev);
+	kgsl_active_count_put(device);
 }
 
 static inline bool adreno_has_sptprac_gdsc(struct adreno_device *adreno_dev)
@@ -1701,235 +1809,58 @@ static inline bool adreno_has_gbif(struct adreno_device *adreno_dev)
 }
 
 /**
- * adreno_wait_for_halt_ack - wait for acknowlegement for a bus halt request
+ * adreno_wait_for_halt_ack() - wait for GBIF/VBIF acknowledgment
+ * for given HALT request.
  * @ack_reg: register offset to wait for acknowledge
- * @mask: A mask value to wait for
- *
- * Return: 0 on success or -ETIMEDOUT if the request timed out
  */
 static inline int adreno_wait_for_halt_ack(struct kgsl_device *device,
 	int ack_reg, unsigned int mask)
 {
-	void __iomem *addr = device->reg_virt + (ack_reg << 2);
-	u32 val;
+	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
+	unsigned long wait_for_vbif;
+	unsigned int val;
+	int ret = 0;
 
-	if (readl_poll_timeout(addr, val, (val & mask) == mask, 100,
-		VBIF_RESET_ACK_TIMEOUT  * 1000)) {
-		dev_err(device->dev,
-			"GBIF/VBIF Halt ack timeout: reg=%08x mask=%08x status=%08x\n",
-			ack_reg, mask, val);
-		return -ETIMEDOUT;
+	/* wait for the transactions to clear */
+	wait_for_vbif = jiffies + msecs_to_jiffies(VBIF_RESET_ACK_TIMEOUT);
+	while (1) {
+		adreno_readreg(adreno_dev, ack_reg,
+			&val);
+		if ((val & mask) == mask)
+			break;
+		if (time_after(jiffies, wait_for_vbif)) {
+			dev_err(device->dev,
+				"GBIF/VBIF Halt ack timeout: reg=%08X mask=%08X status=%08X\n",
+				ack_reg, mask, val);
+			ret = -ETIMEDOUT;
+			break;
+		}
 	}
 
-	return 0;
+	return ret;
 }
 
-/**
- * adreno_move_preempt_state - Update the preemption state
- * @adreno_dev: An Adreno GPU device handle
- * @old: The current state of the preemption
- * @new: The new state of the preemption
- *
- * Return: True if the state was updated or false if not
- */
-static inline bool adreno_move_preempt_state(struct adreno_device *adreno_dev,
-	enum adreno_preempt_states old, enum adreno_preempt_states new)
+static inline void adreno_deassert_gbif_halt(struct adreno_device *adreno_dev)
 {
-	return (atomic_cmpxchg(&adreno_dev->preempt.state, old, new) == old);
-}
+	if (adreno_has_gbif(adreno_dev)) {
+		adreno_writereg(adreno_dev, ADRENO_REG_GBIF_HALT, 0x0);
 
-/**
- * adreno_reg_offset_init - Helper function to initialize reg_offsets
- * @reg_offsets: Pointer to an array of register offsets
- *
- * Helper function to setup register_offsets for a target. Go through
- * and set ADRENO_REG_UNUSED for all unused entries in the list.
- */
-static inline void adreno_reg_offset_init(u32 *reg_offsets)
-{
-	int i;
-
-	/*
-	 * Initialize uninitialzed gpu registers, only needs to be done once.
-	 * Make all offsets that are not initialized to ADRENO_REG_UNUSED
-	 */
-	for (i = 0; i < ADRENO_REG_REGISTER_MAX; i++) {
-		if (!reg_offsets[i])
-			reg_offsets[i] = ADRENO_REG_UNUSED;
+		/*
+		 * Release GBIF GX halt. For A615 family, GPU GX halt
+		 * will be cleared automatically on reset.
+		 */
+		if (!gmu_core_gpmu_isenabled(KGSL_DEVICE(adreno_dev)) &&
+			!adreno_is_a615_family(adreno_dev))
+			adreno_writereg(adreno_dev,
+				ADRENO_REG_RBBM_GBIF_HALT, 0x0);
 	}
 }
-
-static inline u32 adreno_get_level(u32 priority)
-{
-	u32 level = priority / KGSL_PRIORITY_MAX_RB_LEVELS;
-
-	return min_t(u32, level, KGSL_PRIORITY_MAX_RB_LEVELS - 1);
-}
-
+void adreno_gmu_clear_and_unmask_irqs(struct adreno_device *adreno_dev);
+void adreno_gmu_mask_and_clear_irqs(struct adreno_device *adreno_dev);
 int adreno_gmu_fenced_write(struct adreno_device *adreno_dev,
 	enum adreno_regs offset, unsigned int val,
 	unsigned int fence_mask);
-
-/**
- * adreno_get_firwmare - Load firmware into a adreno_firmware struct
- * @adreno_dev: An Adreno GPU device handle
- * @fwfile: Firmware file to load
- * @firmware: A &struct adreno_firmware container for the firmware.
- *
- * Load the specified firmware file into the memdesc in &struct adreno_firmware
- * and get the size and version from the data.
- *
- * Return: 0 on success or negative on failure
- */
-int adreno_get_firmware(struct adreno_device *adreno_dev,
-		const char *fwfile, struct adreno_firmware *firmware);
-/**
- * adreno_zap_shader_load - Helper function for loading the zap shader
- * adreno_dev: A handle to an Adreno GPU device
- * name: Name of the zap shader to load
- *
- * A target indepedent helper function for loading the zap shader.
- *
- * Return: 0 on success or negative on failure.
- */
-int adreno_zap_shader_load(struct adreno_device *adreno_dev,
-		const char *name);
-
-/**
- * adreno_irq_callbacks - Helper function to handle IRQ callbacks
- * @adreno_dev: Adreno GPU device handle
- * @funcs: List of callback functions
- * @status: Interrupt status
- *
- * Walk the bits in the interrupt status and call any applicable callbacks.
- * Return: IRQ_HANDLED if one or more interrupt callbacks were called.
- */
-irqreturn_t adreno_irq_callbacks(struct adreno_device *adreno_dev,
-		const struct adreno_irq_funcs *funcs, u32 status);
-
-
-/**
- * adreno_device_probe - Generic adreno device probe function
- * @pdev: Pointer to the platform device
- * @adreno_dev: Adreno GPU device handle
- *
- * Do the generic setup for the Adreno device. Called from the target specific
- * probe functions.
- *
- * Return: 0 on success or negative on failure
- */
-int adreno_device_probe(struct platform_device *pdev,
-		struct adreno_device *adreno_dev);
-
-/**
- * adreno_power_cycle - Suspend and resume the device
- * @adreno_dev: Pointer to the adreno device
- * @callback: Function that needs to be executed
- * @priv: Argument to be passed to the callback
- *
- * Certain properties that can be set via sysfs need to power
- * cycle the device to take effect. This function suspends
- * the device, executes the callback, and resumes the device.
- *
- * Return: 0 on success or negative on failure
- */
-int adreno_power_cycle(struct adreno_device *adreno_dev,
-	void (*callback)(struct adreno_device *adreno_dev, void *priv),
-	void *priv);
-
-/**
- * adreno_power_cycle_bool - Power cycle the device to change device setting
- * @adreno_dev: Pointer to the adreno device
- * @flag: Flag that needs to be set
- * @val: The value flag should be set to
- *
- * Certain properties that can be set via sysfs need to power cycle the device
- * to take effect. This function suspends the device, sets the flag, and
- * resumes the device.
- *
- * Return: 0 on success or negative on failure
- */
-int adreno_power_cycle_bool(struct adreno_device *adreno_dev,
-	bool *flag, bool val);
-
-/**
- * adreno_power_cycle_u32 - Power cycle the device to change device setting
- * @adreno_dev: Pointer to the adreno device
- * @flag: Flag that needs to be set
- * @val: The value flag should be set to
- *
- * Certain properties that can be set via sysfs need to power cycle the device
- * to take effect. This function suspends the device, sets the flag, and
- * resumes the device.
- *
- * Return: 0 on success or negative on failure
- */
-int adreno_power_cycle_u32(struct adreno_device *adreno_dev,
-	u32 *flag, u32 val);
-
-/**
- * adreno_set_active_ctxs_null - Give up active context refcount
- * @adreno_dev: Adreno GPU device handle
- *
- * This puts back the reference for that last active context on
- * each ringbuffer when going in and out of slumber.
- */
-void adreno_set_active_ctxs_null(struct adreno_device *adreno_dev);
-
-/**
- * adreno_get_bus_counters - Allocate the bus dcvs counters
- * @adreno_dev: Adreno GPU device handle
- *
- * This function allocates the various gpu counters to measure
- * gpu bus usage for bus dcvs
- */
-void adreno_get_bus_counters(struct adreno_device *adreno_dev);
-
-/**
- * adreno_clear_dcvs_counters - Clear the dcvs measurements
- * @adreno_dev: Adreno GPU device handle
- *
- * The various dcvs statistics need to be cleared everytime we
- * power up the gpu
- */
-void adreno_clear_dcvs_counters(struct adreno_device *adreno_dev);
-
-/**
- * gmu_fault_snapshot - Set gmu fault and trigger snapshot
- * @device: Pointer to the kgsl device
- *
- * Set the gmu fault and take snapshot when we hit a gmu fault
- */
-void gmu_fault_snapshot(struct kgsl_device *device);
-
-/**
- * adreno_suspend_context - Make sure device is idle
- * @device: Pointer to the kgsl device
- *
- * This function processes the profiling results and checks if the
- * device is idle so that it can be turned off safely
- *
- * Return: 0 on success or negative error on failure
- */
-int adreno_suspend_context(struct kgsl_device *device);
-
-/*
- * adreno_profile_submit_time - Populate profiling buffer with timestamps
- * @time: Container for the statistics
- *
- * Populate the draw object user profiling buffer with the timestamps
- * recored in the adreno_submit_time structure at the time of draw object
- * submission.
- */
-void adreno_profile_submit_time(struct adreno_submit_time *time);
-
-/**
- * adreno_mark_guilty_context - Mark the given context as guilty
- * (failed recovery)
- * @device: Pointer to a KGSL device structure
- * @id: Context ID of the guilty context (or 0 to mark all as guilty)
- *
- * Mark the given (or all) context(s) as guilty (failed recovery)
- */
-void adreno_mark_guilty_context(struct kgsl_device *device, unsigned int id);
+int adreno_clear_pending_transactions(struct kgsl_device *device);
+void adreno_gmu_send_nmi(struct adreno_device *adreno_dev);
+void adreno_smmu_resume(struct adreno_device *adreno_dev);
 #endif /*__ADRENO_H */

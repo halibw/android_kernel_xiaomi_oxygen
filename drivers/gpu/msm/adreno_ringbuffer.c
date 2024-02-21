@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2002,2007-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2002,2007-2020, The Linux Foundation. All rights reserved.
  * Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
-#include <linux/interconnect.h>
 #include <linux/sched/clock.h>
 #include <linux/slab.h>
 
@@ -19,11 +18,11 @@
 
 
 #define RB_HOSTPTR(_rb, _pos) \
-	((unsigned int *) ((_rb)->buffer_desc->hostptr + \
+	((unsigned int *) ((_rb)->buffer_desc.hostptr + \
 		((_pos) * sizeof(unsigned int))))
 
 #define RB_GPUADDR(_rb, _pos) \
-	((_rb)->buffer_desc->gpuaddr + ((_pos) * sizeof(unsigned int)))
+	((_rb)->buffer_desc.gpuaddr + ((_pos) * sizeof(unsigned int)))
 
 static inline bool is_internal_cmds(unsigned int flags)
 {
@@ -34,11 +33,7 @@ static void adreno_get_submit_time(struct adreno_device *adreno_dev,
 		struct adreno_ringbuffer *rb,
 		struct adreno_submit_time *time)
 {
-	const struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
 	unsigned long flags;
-	struct adreno_context *drawctxt = rb->drawctxt_active;
-	struct kgsl_context *context = &drawctxt->base;
-
 	/*
 	 * Here we are attempting to create a mapping between the
 	 * GPU time domain (alwayson counter) and the CPU time domain
@@ -51,11 +46,22 @@ static void adreno_get_submit_time(struct adreno_device *adreno_dev,
 
 	local_irq_save(flags);
 
-	time->ticks = gpudev->read_alwayson(adreno_dev);
+	/* Read always on registers */
+	if (!adreno_is_a3xx(adreno_dev)) {
+		adreno_readreg64(adreno_dev,
+			ADRENO_REG_RBBM_ALWAYSON_COUNTER_LO,
+			ADRENO_REG_RBBM_ALWAYSON_COUNTER_HI,
+			&time->ticks);
+
+		/* Mask hi bits as they may be incorrect on some targets */
+		if (ADRENO_GPUREV(adreno_dev) >= 400 &&
+				ADRENO_GPUREV(adreno_dev) <= ADRENO_REV_A530)
+			time->ticks &= 0xFFFFFFFF;
+	} else
+		time->ticks = 0;
 
 	/* Trace the GPU time to create a mapping to ftrace time */
-	trace_adreno_cmdbatch_sync(context->id, context->priority,
-		drawctxt->timestamp, time->ticks);
+	trace_adreno_cmdbatch_sync(rb->drawctxt_active, time->ticks);
 
 	/* Get the kernel clock for time since boot */
 	time->ktime = local_clock();
@@ -70,6 +76,7 @@ static void adreno_ringbuffer_wptr(struct adreno_device *adreno_dev,
 		struct adreno_ringbuffer *rb)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+	struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
 	unsigned long flags;
 	int ret = 0;
 
@@ -84,6 +91,17 @@ static void adreno_ringbuffer_wptr(struct adreno_device *adreno_dev,
 			kgsl_pwrscale_busy(device);
 
 			/*
+			 * There could be a situation where GPU comes out of
+			 * ifpc after a fenced write transaction but before
+			 * reading AHB_FENCE_STATUS from KMD, it goes back to
+			 * ifpc due to inactivity (kernel scheduler plays a
+			 * role here). Put a keep alive vote to avoid such
+			 * unlikely scenario.
+			 */
+			if (gpudev->gpu_keepalive)
+				gpudev->gpu_keepalive(adreno_dev, true);
+
+			/*
 			 * Ensure the write posted after a possible
 			 * GMU wakeup (write could have dropped during wakeup)
 			 */
@@ -91,6 +109,9 @@ static void adreno_ringbuffer_wptr(struct adreno_device *adreno_dev,
 				ADRENO_REG_CP_RB_WPTR, rb->_wptr,
 				FENCE_STATUS_WRITEDROPPED0_MASK);
 			rb->skip_inline_wptr = false;
+			if (gpudev->gpu_keepalive)
+				gpudev->gpu_keepalive(adreno_dev, false);
+
 		}
 	} else {
 		/*
@@ -110,10 +131,54 @@ static void adreno_ringbuffer_wptr(struct adreno_device *adreno_dev,
 		 * If WPTR update fails, take inline snapshot and trigger
 		 * recovery.
 		 */
-		gmu_fault_snapshot(device);
+		gmu_core_snapshot(device);
 		adreno_set_gpu_fault(adreno_dev,
 			ADRENO_GMU_FAULT_SKIP_SNAPSHOT);
 		adreno_dispatcher_schedule(device);
+	}
+}
+
+static void adreno_profile_submit_time(struct adreno_submit_time *time)
+{
+	struct kgsl_drawobj *drawobj;
+	struct kgsl_drawobj_cmd *cmdobj;
+	struct kgsl_mem_entry *entry;
+
+	if (time == NULL)
+		return;
+
+	drawobj = time->drawobj;
+
+	if (drawobj == NULL)
+		return;
+
+	cmdobj = CMDOBJ(drawobj);
+	entry = cmdobj->profiling_buf_entry;
+
+	if (entry) {
+		struct kgsl_drawobj_profiling_buffer *profile_buffer;
+
+		profile_buffer = kgsl_gpuaddr_to_vaddr(&entry->memdesc,
+					cmdobj->profiling_buffer_gpuaddr);
+
+		if (profile_buffer == NULL)
+			return;
+
+		/* Return kernel clock time to the the client if requested */
+		if (drawobj->flags & KGSL_DRAWOBJ_PROFILING_KTIME) {
+			uint64_t secs = time->ktime;
+
+			profile_buffer->wall_clock_ns =
+				do_div(secs, NSEC_PER_SEC);
+			profile_buffer->wall_clock_s = secs;
+		} else {
+			profile_buffer->wall_clock_s = time->utime.tv_sec;
+			profile_buffer->wall_clock_ns = time->utime.tv_nsec;
+		}
+
+		profile_buffer->gpu_ticks_queued = time->ticks;
+
+		kgsl_memdesc_unmap(&entry->memdesc);
 	}
 }
 
@@ -213,6 +278,33 @@ unsigned int *adreno_ringbuffer_allocspace(struct adreno_ringbuffer *rb,
 	return ERR_PTR(-ENOSPC);
 }
 
+/**
+ * adreno_ringbuffer_start() - Ringbuffer start
+ * @adreno_dev: Pointer to adreno device
+ */
+int adreno_ringbuffer_start(struct adreno_device *adreno_dev)
+{
+	struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
+	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+	struct adreno_ringbuffer *rb;
+	int i;
+
+	/* Setup the ringbuffers state before we start */
+	FOR_EACH_RINGBUFFER(adreno_dev, rb, i) {
+		kgsl_sharedmem_set(device, &(rb->buffer_desc),
+				0, 0xAA, KGSL_RB_SIZE);
+		if (!adreno_is_a3xx(adreno_dev))
+			kgsl_sharedmem_writel(device, &device->scratch,
+					SCRATCH_RPTR_OFFSET(rb->id), 0);
+		rb->wptr = 0;
+		rb->_wptr = 0;
+		rb->wptr_preempt_end = 0xFFFFFFFF;
+	}
+
+	/* start is specific GPU rb */
+	return gpudev->rb_start(adreno_dev);
+}
+
 void adreno_ringbuffer_stop(struct adreno_device *adreno_dev)
 {
 	struct adreno_ringbuffer *rb;
@@ -230,44 +322,15 @@ static int _rb_readtimestamp(struct kgsl_device *device,
 		timestamp);
 }
 
-static int _adreno_ringbuffer_init(struct adreno_device *adreno_dev,
+static int _adreno_ringbuffer_probe(struct adreno_device *adreno_dev,
 		int id)
 {
-	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct adreno_ringbuffer *rb = &adreno_dev->ringbuffers[id];
+	int ret;
 	unsigned int priv = 0;
 
-	/*
-	 * Allocate mem for storing RB pagetables and commands to
-	 * switch pagetable
-	 */
-	if (IS_ERR_OR_NULL(rb->pagetable_desc)) {
-		rb->pagetable_desc = kgsl_allocate_global(device, PAGE_SIZE,
-			SZ_16K, 0, KGSL_MEMDESC_PRIVILEGED, "pagetable_desc");
-		if (IS_ERR(rb->pagetable_desc))
-			return PTR_ERR(rb->pagetable_desc);
-	}
-
-	/* allocate a chunk of memory to create user profiling IB1s */
-	if (IS_ERR_OR_NULL(rb->profile_desc))
-		rb->profile_desc = kgsl_allocate_global(device, PAGE_SIZE,
-			0, KGSL_MEMFLAGS_GPUREADONLY, 0, "profile_desc");
-
-	if (ADRENO_FEATURE(adreno_dev, ADRENO_APRIV))
-		priv |= KGSL_MEMDESC_PRIVILEGED;
-
-	if (IS_ERR_OR_NULL(rb->buffer_desc)) {
-		rb->buffer_desc = kgsl_allocate_global(device, KGSL_RB_SIZE,
-			SZ_4K, KGSL_MEMFLAGS_GPUREADONLY, priv, "ringbuffer");
-		if (IS_ERR(rb->buffer_desc))
-			return PTR_ERR(rb->buffer_desc);
-	}
-
-	if (!list_empty(&rb->events.group))
-		return 0;
-
 	rb->id = id;
-	kgsl_add_event_group(device, &rb->events, NULL, _rb_readtimestamp, rb,
+	kgsl_add_event_group(&rb->events, NULL, _rb_readtimestamp, rb,
 		"rb_events-%d", id);
 
 	rb->timestamp = 0;
@@ -275,27 +338,31 @@ static int _adreno_ringbuffer_init(struct adreno_device *adreno_dev,
 
 	spin_lock_init(&rb->preempt_lock);
 
-	return 0;
+	/*
+	 * Allocate mem for storing RB pagetables and commands to
+	 * switch pagetable
+	 */
+	ret = kgsl_allocate_global(KGSL_DEVICE(adreno_dev), &rb->pagetable_desc,
+		PAGE_SIZE, 0, KGSL_MEMDESC_PRIVILEGED, "pagetable_desc");
+	if (ret)
+		return ret;
+
+	/* allocate a chunk of memory to create user profiling IB1s */
+	kgsl_allocate_global(KGSL_DEVICE(adreno_dev), &rb->profile_desc,
+		PAGE_SIZE, KGSL_MEMFLAGS_GPUREADONLY, 0, "profile_desc");
+
+	/* For targets that support it, make the ringbuffer privileged */
+	if (ADRENO_FEATURE(adreno_dev, ADRENO_APRIV))
+		priv |= KGSL_MEMDESC_PRIVILEGED;
+
+	return kgsl_allocate_global(KGSL_DEVICE(adreno_dev), &rb->buffer_desc,
+		KGSL_RB_SIZE, KGSL_MEMFLAGS_GPUREADONLY, priv, "ringbuffer");
 }
 
-static void adreno_preemption_timer(struct timer_list *t)
-{
-	struct adreno_preemption *preempt = from_timer(preempt, t, timer);
-	struct adreno_device *adreno_dev = container_of(preempt,
-						struct adreno_device, preempt);
-
-	/* We should only be here from a triggered state */
-	if (!adreno_move_preempt_state(adreno_dev,
-		ADRENO_PREEMPT_TRIGGERED, ADRENO_PREEMPT_FAULTED))
-		return;
-
-	/* Schedule the worker to take care of the details */
-	queue_work(system_unbound_wq, &adreno_dev->preempt.work);
-}
-
-int adreno_ringbuffer_init(struct adreno_device *adreno_dev)
+int adreno_ringbuffer_probe(struct adreno_device *adreno_dev)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+	struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
 	int i;
 	int status = -ENOMEM;
 
@@ -303,53 +370,69 @@ int adreno_ringbuffer_init(struct adreno_device *adreno_dev)
 		unsigned int priv =
 			KGSL_MEMDESC_RANDOM | KGSL_MEMDESC_PRIVILEGED;
 
-		if (IS_ERR_OR_NULL(device->scratch)) {
-			device->scratch = kgsl_allocate_global(device,
-				PAGE_SIZE, 0, 0, priv, "scratch");
-
-			if (IS_ERR(device->scratch))
-				return PTR_ERR(device->scratch);
-		}
+		status = kgsl_allocate_global(device, &device->scratch,
+				PAGE_SIZE, 0, priv, "scratch");
+		if (status != 0)
+			return status;
 	}
 
 	if (ADRENO_FEATURE(adreno_dev, ADRENO_PREEMPTION))
-		adreno_dev->num_ringbuffers =
-			ARRAY_SIZE(adreno_dev->ringbuffers);
+		adreno_dev->num_ringbuffers = gpudev->num_prio_levels;
 	else
 		adreno_dev->num_ringbuffers = 1;
 
 	for (i = 0; i < adreno_dev->num_ringbuffers; i++) {
-		status = _adreno_ringbuffer_init(adreno_dev, i);
-		if (status) {
-			adreno_ringbuffer_close(adreno_dev);
-			return status;
-		}
+		status = _adreno_ringbuffer_probe(adreno_dev, i);
+		if (status != 0)
+			break;
 	}
 
-	adreno_dev->cur_rb = &(adreno_dev->ringbuffers[0]);
+	if (!status && ADRENO_FEATURE(adreno_dev, ADRENO_PREEMPTION)) {
+		int r = 0;
 
-	if (ADRENO_FEATURE(adreno_dev, ADRENO_PREEMPTION)) {
-		const struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
-		struct adreno_preemption *preempt = &adreno_dev->preempt;
-		int ret;
+		if (gpudev->preemption_init)
+			r = gpudev->preemption_init(adreno_dev);
 
-		timer_setup(&preempt->timer, adreno_preemption_timer, 0);
-
-		ret = gpudev->preemption_init(adreno_dev);
-		WARN(ret, "adreno GPU preemption is disabled\n");
+		if (!WARN(r, "adreno: GPU preemption is disabled\n"))
+			set_bit(ADRENO_DEVICE_PREEMPTION, &adreno_dev->priv);
 	}
 
-	return 0;
+	if (status)
+		adreno_ringbuffer_close(adreno_dev);
+	else
+		adreno_dev->cur_rb = &(adreno_dev->ringbuffers[0]);
+
+	return status;
+}
+
+static void _adreno_ringbuffer_close(struct adreno_device *adreno_dev,
+		struct adreno_ringbuffer *rb)
+{
+	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+
+	kgsl_free_global(device, &rb->pagetable_desc);
+	kgsl_free_global(device, &rb->profile_desc);
+	kgsl_free_global(device, &rb->buffer_desc);
+	kgsl_del_event_group(&rb->events);
+	memset(rb, 0, sizeof(struct adreno_ringbuffer));
 }
 
 void adreno_ringbuffer_close(struct adreno_device *adreno_dev)
 {
-	struct adreno_preemption *preempt = &adreno_dev->preempt;
+	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+	struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
+	struct adreno_ringbuffer *rb;
+	int i;
 
-	if (!ADRENO_FEATURE(adreno_dev, ADRENO_PREEMPTION))
-		return;
+	if (!adreno_is_a3xx(adreno_dev))
+		kgsl_free_global(device, &device->scratch);
 
-	del_timer(&preempt->timer);
+	FOR_EACH_RINGBUFFER(adreno_dev, rb, i)
+		_adreno_ringbuffer_close(adreno_dev, rb);
+
+	if (ADRENO_FEATURE(adreno_dev, ADRENO_PREEMPTION))
+		if (gpudev->preemption_close)
+			gpudev->preemption_close(adreno_dev);
 }
 
 /*
@@ -401,7 +484,7 @@ adreno_ringbuffer_addcmds(struct adreno_ringbuffer *rb,
 				struct adreno_submit_time *time)
 {
 	struct adreno_device *adreno_dev = ADRENO_RB_DEVICE(rb);
-	const struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
+	struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	unsigned int *ringcmds, *start;
 	unsigned int total_sizedwords = sizedwords;
@@ -561,7 +644,7 @@ adreno_ringbuffer_addcmds(struct adreno_ringbuffer *rb,
 		*ringcmds++ = cp_mem_packet(adreno_dev,
 				CP_INDIRECT_BUFFER_PFE, 2, 1);
 		ringcmds += cp_gpuaddr(adreno_dev, ringcmds,
-				adreno_dev->pwron_fixup->gpuaddr);
+				adreno_dev->pwron_fixup.gpuaddr);
 		*ringcmds++ = adreno_dev->pwron_fixup_dwords;
 
 		/* Re-enable protected mode */
@@ -755,9 +838,9 @@ static void adreno_ringbuffer_set_constraint(struct kgsl_device *device,
 		((context->flags & KGSL_CONTEXT_PWR_CONSTRAINT) ||
 			(flags & KGSL_CONTEXT_PWR_CONSTRAINT))) {
 
-		if (IS_ERR(device->l3_icc)) {
+		if (!device->l3_clk) {
 			dev_err_once(device->dev,
-				"l3_icc path not available\n");
+				"l3_vote clk not available\n");
 			return;
 		}
 
@@ -778,21 +861,15 @@ static void adreno_ringbuffer_set_constraint(struct kgsl_device *device,
 			new_l3 = min_t(unsigned int, new_l3,
 					device->num_l3_pwrlevels - 1);
 
-			if (device->cur_l3_pwrlevel == new_l3)
-				return;
-
-			ret = icc_set_bw(device->l3_icc, 0,
+			ret = clk_set_rate(device->l3_clk,
 					device->l3_freq[new_l3]);
 
-			if (!ret) {
-				trace_kgsl_constraint(device,
-					KGSL_CONSTRAINT_L3_PWRLEVEL, new_l3, 1);
+			if (!ret)
 				device->cur_l3_pwrlevel = new_l3;
-			} else {
+			else
 				dev_err_ratelimited(device->dev,
 						       "Could not set l3_vote: %d\n",
 						       ret);
-			}
 			break;
 			}
 		}
@@ -838,12 +915,12 @@ static int set_user_profiling(struct adreno_device *adreno_dev,
 	u64 ib_gpuaddr;
 	u32 *ib;
 
-	if (IS_ERR(rb->profile_desc))
+	if (!rb->profile_desc.hostptr)
 		return 0;
 
-	ib = ((u32 *) rb->profile_desc->hostptr) +
+	ib = ((u32 *) rb->profile_desc.hostptr) +
 		(rb->profile_index * PROFILE_IB_DWORDS);
-	ib_gpuaddr = rb->profile_desc->gpuaddr +
+	ib_gpuaddr = rb->profile_desc.gpuaddr +
 		(rb->profile_index * (PROFILE_IB_DWORDS << 2));
 
 	dwords = _get_alwayson_counter(adreno_dev, ib, gpuaddr);
@@ -864,7 +941,7 @@ int adreno_ringbuffer_submitcmd(struct adreno_device *adreno_dev,
 		struct adreno_submit_time *time)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-	const struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
+	struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
 	struct kgsl_drawobj *drawobj = DRAWOBJ(cmdobj);
 	struct kgsl_memobj_node *ib;
 	unsigned int numibs = 0;
@@ -1008,7 +1085,7 @@ int adreno_ringbuffer_submitcmd(struct adreno_device *adreno_dev,
 
 	if (kernel_profiling) {
 		cmds += _get_alwayson_counter(adreno_dev, cmds,
-			adreno_dev->profile_buffer->gpuaddr +
+			adreno_dev->profile_buffer.gpuaddr +
 			ADRENO_DRAWOBJ_PROFILE_OFFSET(cmdobj->profile_index,
 				started));
 	}
@@ -1064,7 +1141,7 @@ int adreno_ringbuffer_submitcmd(struct adreno_device *adreno_dev,
 
 	if (kernel_profiling) {
 		cmds += _get_alwayson_counter(adreno_dev, cmds,
-			adreno_dev->profile_buffer->gpuaddr +
+			adreno_dev->profile_buffer.gpuaddr +
 			ADRENO_DRAWOBJ_PROFILE_OFFSET(cmdobj->profile_index,
 				retired));
 	}
