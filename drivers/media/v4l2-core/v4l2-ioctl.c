@@ -1075,6 +1075,13 @@ static int v4l_querycap(const struct v4l2_ioctl_ops *ops,
 
 	ret = ops->vidioc_querycap(file, fh, cap);
 
+#if IS_ENABLED(CONFIG_MACH_XIAOMI_OXYGEN)
+	cap->capabilities |= V4L2_CAP_EXT_PIX_FORMAT;
+
+	WARN(!(cap->capabilities & V4L2_CAP_DEVICE_CAPS) ||
+		!cap->device_caps, "Bad caps for driver %s, %x %x",
+		cap->driver, cap->capabilities, cap->device_caps);
+#else
 	/*
 	 * Drivers must not change device_caps, so check for this and
 	 * warn if this happened.
@@ -1088,6 +1095,7 @@ static int v4l_querycap(const struct v4l2_ioctl_ops *ops,
 		 (vfd->device_caps | V4L2_CAP_DEVICE_CAPS)) !=
 		(vfd->device_caps | V4L2_CAP_DEVICE_CAPS));
 	cap->capabilities |= V4L2_CAP_EXT_PIX_FORMAT;
+#endif
 	cap->device_caps |= V4L2_CAP_EXT_PIX_FORMAT;
 
 	return ret;
