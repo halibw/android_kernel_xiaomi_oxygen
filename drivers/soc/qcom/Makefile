@@ -88,7 +88,6 @@ obj-$(CONFIG_MSM_EVENT_TIMER) += event_timer.o
 obj-$(CONFIG_MSM_SPSS_UTILS) += spss_utils.o
 obj-$(CONFIG_MSM_IDLE_STATS)	+= lpm-stats.o
 obj-$(CONFIG_MSM_PERFORMANCE) += msm_performance.o
-obj-$(CONFIG_QTI_RPM_STATS_LOG) += rpmh_master_stat.o
 ifdef CONFIG_QCOM_RPMH
 obj-$(CONFIG_QTI_RPM_STATS_LOG) += rpmh_master_stat.o
 else
