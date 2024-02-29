@@ -98,7 +98,6 @@ static struct bam_ops_if bam_default_ops = {
 };
 static struct bam_ops_if *bam_ops = &bam_default_ops;
 
-#if defined(DEBUG)
 static uint32_t bam_dmux_read_cnt;
 static uint32_t bam_dmux_write_cnt;
 static uint32_t bam_dmux_write_cpy_cnt;
@@ -109,6 +108,7 @@ static atomic_t bam_dmux_ack_out_cnt = ATOMIC_INIT(0);
 static atomic_t bam_dmux_ack_in_cnt = ATOMIC_INIT(0);
 static atomic_t bam_dmux_a2_pwr_cntl_in_cnt = ATOMIC_INIT(0);
 
+#if defined(DEBUG)
 #define DBG(x...) do {		                 \
 		if (msm_bam_dmux_debug_enable)  \
 			pr_debug(x);	         \
