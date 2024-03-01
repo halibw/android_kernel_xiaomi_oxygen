@@ -488,6 +488,7 @@ static int get_bus_node_device_data(
 {
 	bool enable_only;
 	bool setrate_only;
+	struct clk *clk;
 	struct device_node *qos_clk_node;
 
 	node_device->node_info = get_node_info_data(dev_node, pdev);
@@ -530,18 +531,15 @@ static int get_bus_node_device_data(
 								setrate_only;
 		}
 
-		node_device->clk[DUAL_CTX].clk = of_clk_get_by_name(dev_node,
-							"bus_clk");
-
-		if (IS_ERR_OR_NULL(node_device->clk[DUAL_CTX].clk)) {
+		clk = of_clk_get_by_name(dev_node, "bus_clk");
+		if (IS_ERR_OR_NULL(clk)) {
 			int ret;
 
 			dev_err(&pdev->dev,
 				"%s:Failed to get bus clk for bus%d ctx%d\n",
 				__func__, node_device->node_info->id,
 								DUAL_CTX);
-			ret = (IS_ERR(node_device->clk[DUAL_CTX].clk) ?
-			PTR_ERR(node_device->clk[DUAL_CTX].clk) : -ENXIO);
+			ret = (PTR_ERR(node_device->clk[DUAL_CTX].clk));
 			return ret;
 		}
 
