@@ -859,7 +859,7 @@ int __video_register_device(struct video_device *vdev,
 	/* the v4l2_dev pointer MUST be present */
 	if (WARN_ON(!vdev->v4l2_dev))
 		return -EINVAL;
-#if !IS_ENABLED(CONFIG_MACH_XIAOMI_OXYGEN)
+#if !IS_ENABLED(CONFIG_ARCH_MSM8953)
 	/* the device_caps field MUST be set for all but subdevs */
 	if (WARN_ON(type != VFL_TYPE_SUBDEV && !vdev->device_caps))
 		return -EINVAL;

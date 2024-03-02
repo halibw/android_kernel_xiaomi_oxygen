@@ -1075,7 +1075,7 @@ static int v4l_querycap(const struct v4l2_ioctl_ops *ops,
 
 	ret = ops->vidioc_querycap(file, fh, cap);
 
-#if IS_ENABLED(CONFIG_MACH_XIAOMI_OXYGEN)
+#if IS_ENABLED(CONFIG_ARCH_MSM8953)
 	cap->capabilities |= V4L2_CAP_EXT_PIX_FORMAT;
 
 	WARN(!(cap->capabilities & V4L2_CAP_DEVICE_CAPS) ||
