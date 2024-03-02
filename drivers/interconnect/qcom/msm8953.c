@@ -808,7 +808,7 @@ static void qnoc_sync_state(struct device *dev)
 
 	mutex_unlock(&probe_list_lock);
 
-	pr_err("HOLI ICC Sync State done\n");
+	pr_info("MSM8953 ICC Sync State done\n");
 }
 
 static struct platform_driver qnoc_driver = {
