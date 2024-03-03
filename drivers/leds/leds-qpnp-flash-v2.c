@@ -1767,22 +1767,6 @@ static int qpnp_flash_led_regulator_control(struct led_classdev *led_cdev,
 	return 0;
 }
 
-static struct led_classdev *trigger_to_lcdev(struct led_trigger *trig)
-{
-	struct led_classdev *led_cdev;
-
-	read_lock(&trig->leddev_list_lock);
-	list_for_each_entry(led_cdev, &trig->led_cdevs, trig_list) {
-		if (!strcmp(led_cdev->default_trigger, trig->name)) {
-			read_unlock(&trig->leddev_list_lock);
-			return led_cdev;
-		}
-	}
-
-	read_unlock(&trig->leddev_list_lock);
-	return NULL;
-}
-
 int qpnp_flash_led_prepare(struct led_trigger *trig, int options,
 					int *max_current)
 {

@@ -772,22 +772,6 @@ static void qti_flash_led_switch_brightness_set(
 		snode->enabled = state;
 }
 
-static struct led_classdev *trigger_to_lcdev(struct led_trigger *trig)
-{
-	struct led_classdev *led_cdev;
-
-	read_lock(&trig->leddev_list_lock);
-	list_for_each_entry(led_cdev, &trig->led_cdevs, trig_list) {
-		if (!strcmp(led_cdev->default_trigger, trig->name)) {
-			read_unlock(&trig->leddev_list_lock);
-			return led_cdev;
-		}
-	}
-
-	read_unlock(&trig->leddev_list_lock);
-	return NULL;
-}
-
 static enum hrtimer_restart off_timer_function(struct hrtimer *timer)
 {
 	struct flash_switch_data *snode = container_of(timer,
