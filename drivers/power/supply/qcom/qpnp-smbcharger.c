@@ -21,6 +21,7 @@
 #include <linux/slab.h>
 #include <linux/sched.h>
 #include <linux/power_supply.h>
+#include <linux/qti_power_supply.h>
 #include <linux/of.h>
 #include <linux/of_gpio.h>
 #include <linux/of_irq.h>
@@ -37,13 +38,13 @@
 #include <linux/leds.h>
 #include <linux/rtc.h>
 #include <linux/qpnp/qpnp-adc.h>
-#include <linux/batterydata-lib.h>
-#include <linux/of_batterydata.h>
 #include <linux/msm_bcl.h>
 #include <linux/ktime.h>
 #include <linux/extcon-provider.h>
 #include <linux/pmic-voter.h>
 #include <linux/iio/consumer.h>
+
+#include "battery-profile-loader.h"
 
 /* Mask/Bit helpers */
 #define _SMB_MASK(BITS, POS) \
@@ -4338,7 +4339,7 @@ static int set_usb_psy_dp_dm(struct smbchg_chip *chip, int state)
 	rc = smbchg_read(chip, &reg, chip->usb_chgpth_base + RT_STS, 1);
 	if (!rc && !(reg & USBIN_UV_BIT) && !(reg & USBIN_SRC_DET_BIT)) {
 		pr_smb(PR_MISC, "overwriting state = %d with %d\n",
-				state, POWER_SUPPLY_DP_DM_DPF_DMF);
+				state, QTI_POWER_SUPPLY_DP_DM_DPF_DMF);
 		rc = smbchg_request_dpdm(chip, true);
 		if (rc < 0) {
 			pr_err("Couldn't enable DP/DM for pulsing rc=%d\n", rc);
@@ -4934,7 +4935,7 @@ static int smbchg_prepare_for_pulsing(struct smbchg_chip *chip)
 		goto handle_removal;
 	}
 
-	set_usb_psy_dp_dm(chip, POWER_SUPPLY_DP_DM_DP0P6_DMF);
+	set_usb_psy_dp_dm(chip, QTI_POWER_SUPPLY_DP_DM_DP0P6_DMF);
 
 	/* disable APSD */
 	pr_smb(PR_MISC, "Disabling APSD\n");
@@ -4981,7 +4982,7 @@ static int smbchg_prepare_for_pulsing(struct smbchg_chip *chip)
 		goto out;
 	}
 
-	set_usb_psy_dp_dm(chip, POWER_SUPPLY_DP_DM_DP0P6_DM3P3);
+	set_usb_psy_dp_dm(chip, QTI_POWER_SUPPLY_DP_DM_DP0P6_DM3P3);
 	/* Wait 60mS after entering continuous mode */
 	msleep(60);
 
@@ -5362,7 +5363,7 @@ static int smbchg_dp_dm(struct smbchg_chip *chip, int val)
 	int target_icl_vote_ma;
 
 	switch (val) {
-	case POWER_SUPPLY_DP_DM_PREPARE:
+	case QTI_POWER_SUPPLY_DP_DM_PREPARE:
 		if (!is_hvdcp_present(chip)) {
 			pr_err("No pulsing unless HVDCP\n");
 			return -ENODEV;
@@ -5372,47 +5373,47 @@ static int smbchg_dp_dm(struct smbchg_chip *chip, int val)
 		else
 			rc = smbchg_prepare_for_pulsing(chip);
 		break;
-	case POWER_SUPPLY_DP_DM_UNPREPARE:
+	case QTI_POWER_SUPPLY_DP_DM_UNPREPARE:
 		if (chip->schg_version == QPNP_SCHG_LITE)
 			rc = smbchg_unprepare_for_pulsing_lite(chip);
 		else
 			rc = smbchg_unprepare_for_pulsing(chip);
 		break;
-	case POWER_SUPPLY_DP_DM_CONFIRMED_HVDCP3:
+	case QTI_POWER_SUPPLY_DP_DM_CONFIRMED_HVDCP3:
 		rc = smbchg_hvdcp3_confirmed(chip);
 		break;
-	case POWER_SUPPLY_DP_DM_DP_PULSE:
+	case QTI_POWER_SUPPLY_DP_DM_DP_PULSE:
 		if (chip->schg_version == QPNP_SCHG)
 			rc = set_usb_psy_dp_dm(chip,
-					POWER_SUPPLY_DP_DM_DP_PULSE);
+					QTI_POWER_SUPPLY_DP_DM_DP_PULSE);
 		else
 			rc = smbchg_dp_pulse_lite(chip);
 		if (!rc)
 			chip->pulse_cnt++;
 		pr_smb(PR_MISC, "pulse_cnt = %d\n", chip->pulse_cnt);
 		break;
-	case POWER_SUPPLY_DP_DM_DM_PULSE:
+	case QTI_POWER_SUPPLY_DP_DM_DM_PULSE:
 		if (chip->schg_version == QPNP_SCHG)
 			rc = set_usb_psy_dp_dm(chip,
-					POWER_SUPPLY_DP_DM_DM_PULSE);
+					QTI_POWER_SUPPLY_DP_DM_DM_PULSE);
 		else
 			rc = smbchg_dm_pulse_lite(chip);
 		if (!rc && chip->pulse_cnt)
 			chip->pulse_cnt--;
 		pr_smb(PR_MISC, "pulse_cnt = %d\n", chip->pulse_cnt);
 		break;
-	case POWER_SUPPLY_DP_DM_HVDCP3_SUPPORTED:
+	case QTI_POWER_SUPPLY_DP_DM_HVDCP3_SUPPORTED:
 		chip->hvdcp3_supported = true;
 		pr_smb(PR_MISC, "HVDCP3 supported\n");
 		break;
-	case POWER_SUPPLY_DP_DM_ICL_DOWN:
+	case QTI_POWER_SUPPLY_DP_DM_ICL_DOWN:
 		chip->usb_icl_delta -= 100;
 		target_icl_vote_ma = get_client_vote(chip->usb_icl_votable,
 						PSY_ICL_VOTER);
 		vote(chip->usb_icl_votable, SW_AICL_ICL_VOTER, true,
 				target_icl_vote_ma + chip->usb_icl_delta);
 		break;
-	case POWER_SUPPLY_DP_DM_ICL_UP:
+	case QTI_POWER_SUPPLY_DP_DM_ICL_UP:
 		chip->usb_icl_delta += 100;
 		target_icl_vote_ma = get_client_vote(chip->usb_icl_votable,
 						PSY_ICL_VOTER);
