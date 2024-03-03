@@ -29,6 +29,7 @@
 #include <linux/leds-qpnp-flash.h>
 #include <linux/qpnp/qpnp-adc.h>
 #include <linux/qpnp/qpnp-revid.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/iio/consumer.h>
 #include <linux/debugfs.h>
 #include <linux/uaccess.h>
@@ -167,6 +168,13 @@ enum current_ramp_steps {
 	RAMP_STEP_6P7_US,
 	RAMP_STEP_13P5_US,
 	RAMP_STEP_27US,
+};
+
+struct flash_data {
+        struct list_head link;
+        struct device *dev;
+        int (*func)(struct led_trigger *trig, int options,
+                                        int *max_current);
 };
 
 struct flash_regulator_data {
@@ -2429,6 +2437,24 @@ static int qpnp_flash_led_parse_common_dt(
 	return 0;
 }
 
+static LIST_HEAD(flash_common_data);
+static int qpnp_flash_register_led_prepare(struct device *dev, void *data)
+{
+        struct flash_data *flash_data;
+
+        flash_data = devm_kzalloc(dev, sizeof(struct flash_data),
+                                                GFP_KERNEL);
+        if (!flash_data)
+                return -ENOMEM;
+
+        flash_data->dev = dev;
+        flash_data->func = data;
+
+        list_add(&flash_data->link, &flash_common_data);
+
+        return 0;
+}
+
 static int qpnp_flash_led_probe(struct platform_device *pdev)
 {
 	struct qpnp_flash_led *led;
@@ -2467,7 +2493,6 @@ static int qpnp_flash_led_probe(struct platform_device *pdev)
 	led->pdev = pdev;
 	led->current_addr = FLASH_LED0_CURRENT(led->base);
 	led->current2_addr = FLASH_LED1_CURRENT(led->base);
-	qpnp_flash_led_prepare = qpnp_flash_led_prepare_v1;
 
 	led->pdata = devm_kzalloc(&pdev->dev, sizeof(*led->pdata), GFP_KERNEL);
 	if (!led->pdata)
@@ -2631,6 +2656,13 @@ static int qpnp_flash_led_probe(struct platform_device *pdev)
 		pr_err("error creating 'strobe' entry\n");
 		goto error_led_debugfs;
 	}
+
+	rc = qpnp_flash_register_led_prepare(&pdev->dev,
+                                             qpnp_flash_led_prepare_v1);
+        if (rc < 0) {
+                pr_err("Failed to register flash_led_prepare, rc=%d\n", rc);
+                goto error_led_debugfs;
+        }
 
 	dev_set_drvdata(&pdev->dev, led);
 
