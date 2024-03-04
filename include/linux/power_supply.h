@@ -239,6 +239,7 @@ enum power_supply_type {
 	POWER_SUPPLY_TYPE_USB_FLOAT,		/* Floating charger */
 	POWER_SUPPLY_TYPE_BMS,                  /* Battery Monitor System */
 	POWER_SUPPLY_TYPE_DFP,                  /* Type-C DFP */
+	POWER_SUPPLY_TYPE_UFP,                  /* Type-C UFP */
 };
 
 enum power_supply_usb_type {
