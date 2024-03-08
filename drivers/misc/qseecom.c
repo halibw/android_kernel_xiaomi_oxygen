@@ -9369,13 +9369,14 @@ static int qseecom_init_dev(struct platform_device *pdev)
 	}
 	dma_set_max_seg_size(qseecom.dev, DMA_BIT_MASK(32));
 
+#if !IS_ENABLED(CONFIG_ARCH_MSM8953)
 	rc = of_reserved_mem_device_init_by_idx(&pdev->dev,
 					(&pdev->dev)->of_node, 0);
 	if (rc) {
 		pr_err("Failed to initialize reserved mem, ret %d\n", rc);
 		goto exit_del_cdev;
 	}
-
+#endif
 	return 0;
 
 exit_del_cdev:
