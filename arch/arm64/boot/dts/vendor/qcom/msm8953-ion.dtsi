@@ -25,7 +25,7 @@
 		qcom,ion-heap@8 { /* CP_MM HEAP */
 			reg = <ION_CP_MM_HEAP_ID>;
 			memory-region = <&secure_mem>;
-			qcom,ion-heap-type = "SECURE_DMA";
+			qcom,ion-heap-type = "SYSTEM_SECURE";
 		};
 
 		qcom,ion-heap@27 { /* QSEECOM HEAP */
