@@ -1719,7 +1719,7 @@
 		clock-names = "core_clk";
 	};
 
-		sdcc1_ice: sdcc1ice@7803000 {
+	sdcc1_ice: sdcc1ice@7803000 {
 		compatible = "qcom,ice";
 		reg = <0x7803000 0x8000>;
 		interrupt-names = "sdcc_ice_nonsec_level_irq",
