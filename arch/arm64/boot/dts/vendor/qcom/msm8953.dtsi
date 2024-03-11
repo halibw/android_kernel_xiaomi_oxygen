@@ -185,6 +185,10 @@
 		spi6 = &spi_6;
 	};
 
+	qcom-secure-buffer {
+		compatible = "qcom,secure-buffer";
+	};
+
 	soc: soc {
 		/*
 		 * The ordering of these devices is important to boot time
