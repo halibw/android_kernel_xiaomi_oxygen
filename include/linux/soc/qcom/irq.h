@@ -18,6 +18,11 @@
 #define IRQ_DOMAIN_FLAG_QCOM_PDC_WAKEUP		(IRQ_DOMAIN_FLAG_NONCORE << 0)
 #define IRQ_DOMAIN_FLAG_QCOM_MPM_WAKEUP		(IRQ_DOMAIN_FLAG_NONCORE << 1)
 
+struct qcom_irq_fwspec {
+        struct irq_fwspec fwspec;
+        bool mask;
+};
+
 /**
  * irq_domain_qcom_handle_wakeup: Return if the domain handles interrupt
  *                                configuration
