@@ -1790,7 +1790,7 @@
 		clocks = <&clock_gcc clk_gcc_sdcc1_ahb_clk>,
 			 <&clock_gcc clk_gcc_sdcc1_apps_clk>,
 			 <&clock_gcc clk_gcc_sdcc1_ice_core_clk>;
-		clock-names = "iface_clk", "core_clk", "ice_core_clk";
+		clock-names = "iface", "core", "ice_core";
 		qcom,ice-clk-rates = <270000000 160000000>;
 		qcom,large-address-bus;
 
@@ -1832,7 +1832,7 @@
 
 		clocks = <&clock_gcc clk_gcc_sdcc2_ahb_clk>,
 			<&clock_gcc clk_gcc_sdcc2_apps_clk>;
-		clock-names = "iface_clk", "core_clk";
+		clock-names = "iface", "core";
 
 		qcom,large-address-bus;
 		status = "disabled";
