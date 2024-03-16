@@ -1797,6 +1797,16 @@
 		qcom,large-address-bus;
 
 		status = "disabled";
+
+		qos0 {
+			mask = <0x3f>;
+			vote = <61>;
+		};
+
+		qos1 {
+			mask = <0xc0>;
+			vote = <67>;
+		};
 	};
 
 	sdhc_2: sdhci@7864900 {
@@ -1838,6 +1848,16 @@
 
 		qcom,large-address-bus;
 		status = "disabled";
+
+		qos0 {
+			mask = <0x3f>;
+			vote = <61>;
+		};
+
+		qos1 {
+			mask = <0xc0>;
+			vote = <67>;
+		};
 	};
 
 	qcom,msm-adsprpc-mem {
