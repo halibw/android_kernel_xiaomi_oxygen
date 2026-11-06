@@ -1204,10 +1204,15 @@ static int qcom_scm_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	/* vote for max clk rate for highest performance */
-	ret = clk_set_rate(scm->core_clk, INT_MAX);
-	if (ret)
-		return ret;
+	/*
+	 * vote for max clk rate for highest performance. Legacy MSM clk
+	 * (COMMON_CLK_MSM) returns -EINVAL for a NULL clk, unlike CCF.
+	 */
+	if (scm->core_clk) {
+		ret = clk_set_rate(scm->core_clk, INT_MAX);
+		if (ret)
+			return ret;
+	}
 
 	scm->restart_nb.notifier_call = qcom_scm_do_restart;
 	scm->restart_nb.priority = 130;
