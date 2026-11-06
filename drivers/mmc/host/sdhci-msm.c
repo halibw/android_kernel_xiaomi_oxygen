@@ -560,6 +560,31 @@ static unsigned int sdhci_msm_get_current_limit(struct sdhci_host *host)
 }
 #endif
 
+/*
+ * The legacy drivers/clk/msm framework does not round in clk_set_rate():
+ * rcg_clk_set_rate() only accepts an exact freq_tbl match, and
+ * clk_round_rate() rounds UP (which would overclock the card).
+ * Emulate clk_rcg2_floor_ops: return the highest supported rate <= @req,
+ * or the lowest supported rate if @req is below all of them.
+ */
+static unsigned long sdhci_msm_floor_rate(struct clk *clk, unsigned long req)
+{
+	unsigned long best = 0, cur = 0;
+	long r;
+
+	for (;;) {
+		r = clk_round_rate(clk, cur + 1);	/* next table entry */
+		if (r <= 0 || (unsigned long)r <= cur ||
+		    (unsigned long)r > req)
+			break;
+		best = cur = r;
+	}
+
+	if (best)
+		return best;
+	return r > 0 ? r : req;
+}
+
 static void msm_set_clock_rate_for_bus_mode(struct sdhci_host *host,
 					    unsigned int clock)
 {
@@ -567,17 +592,21 @@ static void msm_set_clock_rate_for_bus_mode(struct sdhci_host *host,
 	struct sdhci_msm_host *msm_host = sdhci_pltfm_priv(pltfm_host);
 	struct mmc_ios curr_ios = host->mmc->ios;
 	struct clk *core_clk = msm_host->bulk_clks[0].clk;
-	unsigned long achieved_rate;
+	unsigned long achieved_rate, set_rate;
 	unsigned int desired_rate;
 	unsigned int mult;
 	int rc;
 
 	mult = msm_get_clock_mult_for_bus_mode(host);
 	desired_rate = clock * mult;
-	rc = clk_set_rate(core_clk, desired_rate);
+	set_rate = sdhci_msm_floor_rate(core_clk, desired_rate);
+	rc = clk_set_rate(core_clk, set_rate);
 	if (rc) {
-		pr_err("%s: Failed to set clock at rate %u at timing %d\n",
-		       mmc_hostname(host->mmc), desired_rate, curr_ios.timing);
+		pr_err("%s: Failed to set clock at rate %lu (req %u) at timing %d: %d\n",
+		       mmc_hostname(host->mmc), set_rate, desired_rate,
+		       curr_ios.timing, rc);
+		/* Keep actual_clock in sync with what the hardware really runs */
+		host->mmc->actual_clock = clk_get_rate(core_clk) / mult;
 		return;
 	}
 
@@ -4371,10 +4400,14 @@ static int sdhci_msm_probe(struct platform_device *pdev)
 	}
 	msm_host->bulk_clks[0].clk = clk;
 
-	/* Vote for maximum clock rate for maximum performance */
-	ret = clk_set_rate(clk, INT_MAX);
+	/*
+	 * Vote for maximum clock rate for maximum performance. Legacy clk/msm
+	 * needs an exact freq_tbl rate, so pick the highest supported one.
+	 * This also makes sure the RCG has a valid rate before it is enabled.
+	 */
+	ret = clk_set_rate(clk, sdhci_msm_floor_rate(clk, ULONG_MAX));
 	if (ret)
-		dev_warn(&pdev->dev, "core clock boost failed\n");
+		dev_warn(&pdev->dev, "core clock boost failed (%d)\n", ret);
 
 	ret = sdhci_msm_setup_ice_clk(msm_host, pdev);
 	if (ret)
@@ -4400,7 +4433,7 @@ static int sdhci_msm_probe(struct platform_device *pdev)
 		dev_err(&pdev->dev, "Failed to set core clk NORETAIN_MEM: %d\n",
 				ret);
 	ret = qcom_clk_set_flags(msm_host->bulk_clks[2].clk,
-			CLKFLAG_RETAIN_MEM);
+			CLKFLAG_NORETAIN_MEM);
 	if (ret)
 		dev_err(&pdev->dev, "Failed to set ice clk RETAIN_MEM: %d\n",
 				ret);
