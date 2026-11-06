@@ -353,6 +353,16 @@
 		qcom,client-id = <0x00000001>;
 	};
 
+	/*
+	 * 5.4 PIL (pil-msa / subsys-pil-tz) calls qcom_scm_pas_*(), which
+	 * dereference __scm; without this node qcom_scm never probes and
+	 * modem PIL oopses in qcom_scm_clk_enable(). No clocks: crypto
+	 * clocks are voted by PIL itself (scm_core_clk proxy votes).
+	 */
+	qcom_scm: qcom,scm {
+		compatible = "qcom,scm";
+	};
+
 	restart@4ab000 {
 		compatible = "qcom,pshold";
 		reg = <0x4ab000 0x4>,
