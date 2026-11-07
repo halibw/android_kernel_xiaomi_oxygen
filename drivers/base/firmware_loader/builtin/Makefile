@@ -5,9 +5,25 @@
 fwdir := $(subst $(quote),,$(CONFIG_EXTRA_FIRMWARE_DIR))
 fwdir := $(addprefix $(srctree)/,$(filter-out /%,$(fwdir)))$(filter /%,$(fwdir))
 
-obj-y  := $(addsuffix .gen.o, $(subst $(quote),,$(CONFIG_EXTRA_FIRMWARE)))
+fw-all := $(subst $(quote),,$(CONFIG_EXTRA_FIRMWARE))
+obj-y  := $(addsuffix .gen.o, $(fw-all))
+
+# Like the old (<= 4.19) firmware/ Makefile: a firmware listed as "foo.fw"
+# that only exists in $(fwdir) as "foo.fw.ihex" is converted to binary in
+# the object tree with objcopy and built in under the name "foo.fw".
+fw-ihex := $(foreach f,$(fw-all),$(if $(wildcard $(fwdir)/$(f)),,$(if $(wildcard $(fwdir)/$(f).ihex),$(f))))
+fw-bin  := $(filter-out $(fw-ihex),$(fw-all))
+
+quiet_cmd_ihex = IHEX    $@
+      cmd_ihex = $(OBJCOPY) -I ihex -O binary $< $@
+
+$(addprefix $(obj)/,$(fw-ihex)): $(obj)/%: $(fwdir)/%.ihex FORCE
+	$(call if_changed,ihex)
+
+targets += $(fw-ihex)
 
 FWNAME    = $(patsubst $(obj)/%.gen.S,%,$@)
+FWPATH    = $(if $(filter $(FWNAME),$(fw-ihex)),$(abspath $(obj)/$(FWNAME)),$(fwdir)/$(FWNAME))
 comma     := ,
 FWSTR     = $(subst $(comma),_,$(subst /,_,$(subst .,_,$(subst -,_,$(FWNAME)))))
 ASM_WORD  = $(if $(CONFIG_64BIT),.quad,.long)
@@ -19,7 +35,7 @@ filechk_fwbin = \
 	echo "    .section .rodata"				;\
 	echo "    .p2align 4"					;\
 	echo "_fw_$(FWSTR)_bin:"				;\
-	echo "    .incbin \"$(fwdir)/$(FWNAME)\""		;\
+	echo "    .incbin \"$(FWPATH)\""			;\
 	echo "_fw_end:"						;\
 	echo "    .section .rodata.str,\"aMS\",$(PROGBITS),1"	;\
 	echo "    .p2align $(ASM_ALIGN)"			;\
@@ -35,7 +51,8 @@ $(obj)/%.gen.S: FORCE
 	$(call filechk,fwbin)
 
 # The .o files depend on the binaries directly; the .S files don't.
-$(addprefix $(obj)/, $(obj-y)): $(obj)/%.gen.o: $(fwdir)/%
+$(addprefix $(obj)/, $(addsuffix .gen.o, $(fw-bin))): $(obj)/%.gen.o: $(fwdir)/%
+$(addprefix $(obj)/, $(addsuffix .gen.o, $(fw-ihex))): $(obj)/%.gen.o: $(obj)/%
 
-targets := $(patsubst $(obj)/%,%, \
+targets += $(patsubst $(obj)/%,%, \
                                 $(shell find $(obj) -name \*.gen.S 2>/dev/null))
