@@ -893,3 +893,5 @@ CONFIG_EXT_HWINFO=y
 CONFIG_INPUT_FINGERPRINT=y
 CONFIG_FINGERPRINT_GOODIX_TA=y
 CONFIG_FINGERPRINT_FPC_TEE=y
+CONFIG_EXTRA_FIRMWARE="ft5446_biel_auo.fw ft5446_biel.fw ft5446_ofilm.fw synaptics_biel_oxygen.fw"
+CONFIG_EXTRA_FIRMWARE_DIR="drivers/base/firmware_loader/builtin"
