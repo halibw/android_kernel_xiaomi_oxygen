@@ -630,6 +630,23 @@ void pm_qos_remove_request(struct pm_qos_request *req)
 
 	cancel_delayed_work_sync(&req->work);
 
+#ifdef CONFIG_SMP
+	/*
+	 * Drop the IRQ affinity notifier before req is wiped below (as in
+	 * msm-4.19). Otherwise desc->affinity_notify keeps pointing into the
+	 * zeroed request, and the next pm_qos_add_request() on the same
+	 * req/irq (e.g. venus __resume) kref_put()s that stale notifier and
+	 * runs pm_qos_irq_release() with pm_qos_class 0 -> NULL constraints.
+	 */
+	if (req->type == PM_QOS_REQ_AFFINE_IRQ) {
+		int ret = 0;
+
+		ret = irq_set_affinity_notifier(req->irq, NULL);
+		if (ret)
+			WARN(1, "IRQ affinity notify set failed\n");
+	}
+#endif
+
 	trace_pm_qos_remove_request(req->pm_qos_class, PM_QOS_DEFAULT_VALUE);
 	pm_qos_update_target(pm_qos_array[req->pm_qos_class]->constraints,
 			     &req->node, PM_QOS_REMOVE_REQ,
