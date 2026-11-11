@@ -375,6 +375,19 @@
 		compatible = "qcom,tee-shared-memory-bridge";
 	};
 
+	/*
+	 * 5.4 subsys-pil-tz defers every "qcom,pil-tz-generic" device
+	 * (a506_zap, venus, ...) until this node has probed (is_inited).
+	 * 4.19 used a built-in msm_bus table instead, so the 4.19 DT has
+	 * no such node: without it kgsl cannot load the zap shader and
+	 * /dev/kgsl-3d0 open fails with -ENODEV.
+	 * No "interconnects": of_icc_get() returns NULL and the PAS
+	 * bandwidth vote becomes a no-op.
+	 */
+	qcom,pil-tz-scm-pas {
+		compatible = "qcom,pil-tz-scm-pas";
+	};
+
 	restart@4ab000 {
 		compatible = "qcom,pshold";
 		reg = <0x4ab000 0x4>,
