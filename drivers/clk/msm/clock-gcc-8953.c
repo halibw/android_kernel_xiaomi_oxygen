@@ -87,6 +87,21 @@ static DEFINE_CLK_VOTER(snoc_wcnss_a_clk, &snoc_a_clk.c, LONG_MAX);
 static DEFINE_CLK_VOTER(sysmmnoc_msmbus_clk, &sysmmnoc_clk.c, LONG_MAX);
 static DEFINE_CLK_VOTER(sysmmnoc_msmbus_a_clk, &sysmmnoc_a_clk.c, LONG_MAX);
 
+/*
+ * ICC voters: the 5.4 interconnect providers (msm8953 icc-rpm) must vote
+ * through a voter like msm_bus does. Setting the rate of the parent RPM
+ * clock directly overrides the voter aggregate, so the msm_bus votes of
+ * mdss/kgsl are lost (BIMC/SNOC drop, MDP underflow -> blue screen).
+ */
+static DEFINE_CLK_VOTER(bimc_icc_clk, &bimc_clk.c, LONG_MAX);
+static DEFINE_CLK_VOTER(bimc_icc_a_clk, &bimc_a_clk.c, LONG_MAX);
+static DEFINE_CLK_VOTER(pcnoc_icc_clk, &pcnoc_clk.c, LONG_MAX);
+static DEFINE_CLK_VOTER(pcnoc_icc_a_clk, &pcnoc_a_clk.c, LONG_MAX);
+static DEFINE_CLK_VOTER(snoc_icc_clk, &snoc_clk.c, LONG_MAX);
+static DEFINE_CLK_VOTER(snoc_icc_a_clk, &snoc_a_clk.c, LONG_MAX);
+static DEFINE_CLK_VOTER(sysmmnoc_icc_clk, &sysmmnoc_clk.c, LONG_MAX);
+static DEFINE_CLK_VOTER(sysmmnoc_icc_a_clk, &sysmmnoc_a_clk.c, LONG_MAX);
+
 /* XO Voter */
 static DEFINE_CLK_BRANCH_VOTER(xo_dwc3_clk, &xo_clk_src.c);
 static DEFINE_CLK_BRANCH_VOTER(xo_lpm_clk, &xo_clk_src.c);
@@ -3511,6 +3526,14 @@ static struct clk_lookup msm_clocks_lookup[] = {
 	CLK_LIST(snoc_wcnss_a_clk),
 	CLK_LIST(sysmmnoc_msmbus_clk),
 	CLK_LIST(sysmmnoc_msmbus_a_clk),
+	CLK_LIST(bimc_icc_clk),
+	CLK_LIST(bimc_icc_a_clk),
+	CLK_LIST(pcnoc_icc_clk),
+	CLK_LIST(pcnoc_icc_a_clk),
+	CLK_LIST(snoc_icc_clk),
+	CLK_LIST(snoc_icc_a_clk),
+	CLK_LIST(sysmmnoc_icc_clk),
+	CLK_LIST(sysmmnoc_icc_a_clk),
 	CLK_LIST(xo_dwc3_clk),
 	CLK_LIST(xo_lpm_clk),
 	CLK_LIST(xo_pil_lpass_clk),

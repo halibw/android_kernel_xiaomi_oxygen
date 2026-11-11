@@ -65,6 +65,15 @@
 #define clk_snoc_wcnss_a_clk				 0xd3949ebc
 #define clk_sysmmnoc_msmbus_a_clk			 0x50600f1b
 #define clk_sysmmnoc_msmbus_clk				 0xd61e5721
+/* voters used by the 5.4 interconnect (ICC) providers */
+#define clk_bimc_icc_clk				 0x1ce4aa01
+#define clk_bimc_icc_a_clk				 0x1ce4aa02
+#define clk_pcnoc_icc_clk				 0x1ce4aa03
+#define clk_pcnoc_icc_a_clk				 0x1ce4aa04
+#define clk_snoc_icc_clk				 0x1ce4aa05
+#define clk_snoc_icc_a_clk				 0x1ce4aa06
+#define clk_sysmmnoc_icc_clk				 0x1ce4aa07
+#define clk_sysmmnoc_icc_a_clk				 0x1ce4aa08
 #define clk_xo_dwc3_clk					 0xfad488ce
 #define clk_xo_lpm_clk					 0x2be48257
 #define clk_xo_pil_lpass_clk				 0xb72aa4c9
