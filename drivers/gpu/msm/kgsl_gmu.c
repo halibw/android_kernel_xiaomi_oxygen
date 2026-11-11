@@ -597,7 +597,7 @@ enum rpmh_vote_type {
 static int rpmh_arc_cmds(struct gmu_device *gmu,
 		struct rpmh_arc_vals *arc, const char *res_id)
 {
-	unsigned int len;
+	unsigned long len;
 
 	memset(arc, 0, sizeof(*arc));
 
@@ -612,7 +612,7 @@ static int rpmh_arc_cmds(struct gmu_device *gmu,
 		return -EINVAL;
 	}
 
-	cmd_db_read_aux_data(res_id, len);
+	cmd_db_read_aux_data(res_id, &len);
 
 	/*
 	 * cmd_db_read_aux_data() gives us a zero-padded table of
