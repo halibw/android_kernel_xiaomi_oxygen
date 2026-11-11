@@ -1598,8 +1598,8 @@
 		reg = <0x400000 0x5A000>;
 
 		clock-names = "bus", "bus_a";
-		clocks = <&clock_gcc clk_bimc_clk>,
-			 <&clock_gcc clk_bimc_a_clk>;
+		clocks = <&clock_gcc clk_bimc_icc_clk>,
+			 <&clock_gcc clk_bimc_icc_a_clk>;
 
 		#interconnect-cells = <1>;
 	};
@@ -1609,8 +1609,8 @@
 		reg = <0x500000 0x12080>;
 
 		clock-names = "bus", "bus_a", "pcnoc_usb3_axi";
-		clocks = <&clock_gcc clk_pcnoc_clk>,
-			 <&clock_gcc clk_pcnoc_a_clk>,
+		clocks = <&clock_gcc clk_pcnoc_icc_clk>,
+			 <&clock_gcc clk_pcnoc_icc_a_clk>,
 			 <&clock_gcc clk_gcc_pcnoc_usb3_axi_clk>;
 
 		#interconnect-cells = <1>;
@@ -1621,8 +1621,8 @@
 		reg = <0x580000 0x16080>;
 
 		clock-names = "bus", "bus_a";
-		clocks = <&clock_gcc clk_snoc_clk>,
-			 <&clock_gcc clk_snoc_a_clk>;
+		clocks = <&clock_gcc clk_snoc_icc_clk>,
+			 <&clock_gcc clk_snoc_icc_a_clk>;
 
 		#interconnect-cells = <1>;
 	};
@@ -1632,8 +1632,8 @@
 		reg = <0x580000 0x16080>;
 
 		clock-names = "bus", "bus_a";
-		clocks = <&clock_gcc clk_sysmmnoc_clk>,
-			 <&clock_gcc clk_sysmmnoc_a_clk>;
+		clocks = <&clock_gcc clk_sysmmnoc_icc_clk>,
+			 <&clock_gcc clk_sysmmnoc_icc_a_clk>;
 
 		#interconnect-cells = <1>;
 	};
