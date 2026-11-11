@@ -363,6 +363,18 @@
 		compatible = "qcom,scm";
 	};
 
+	/*
+	 * 5.4 sub-allocates every TZ-shared buffer from the default
+	 * shmbridge pool: qseecom_open() tzbufs and legacy scm_call2()
+	 * extra-arg buffers (>4 args). Without this node the pool size
+	 * is 0, /dev/qseecom open fails with -ENOMEM and gatekeeper /
+	 * keymaster TAs can't load. 8953 TZ has no SHM bridge support;
+	 * the enable SCM call just fails and the plain pool is kept.
+	 */
+	qtee_shmbridge {
+		compatible = "qcom,tee-shared-memory-bridge";
+	};
+
 	restart@4ab000 {
 		compatible = "qcom,pshold";
 		reg = <0x4ab000 0x4>,
