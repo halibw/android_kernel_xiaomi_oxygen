@@ -93,12 +93,16 @@
 			reg = <0x0 0x8e700000 0x0 0x700000>;
 		};
 
-		venus_mem: venus_region@0 {
-			compatible = "shared-dma-pool";
-			reusable;
-			alloc-ranges = <0x0 0x80000000 0x0 0x10000000>;
-			alignment = <0 0x400000>;
-			size = <0 0x0800000>;
+		/*
+		 * 5.4 PIL (pil_alloc_region) takes the load address from the
+		 * region's "reg" via of_address_to_resource(); a dynamic CMA
+		 * pool (size/alloc-ranges only) fails with "Failed to get the
+		 * resource". Use the static mainline msm8953 locations.
+		 */
+		venus_mem: venus_region@91400000 {
+			compatible = "removed-dma-pool";
+			no-map;
+			reg = <0x0 0x91400000 0x0 0x700000>;
 		};
 
 		secure_mem: secure_region@0 {
@@ -149,12 +153,11 @@
 			size = <0 0x800000>;
 		};
 
-		gpu_mem: gpu_region@0 {
-			compatible = "shared-dma-pool";
-			reusable;
-			alloc-ranges = <0x0 0x80000000 0x0 0x10000000>;
-			alignment = <0 0x400000>;
-			size = <0 0x800000>;
+		/* a506_zap: relocatable 0x2000 image (see venus_mem note) */
+		gpu_mem: gpu_region@81800000 {
+			compatible = "removed-dma-pool";
+			no-map;
+			reg = <0x0 0x81800000 0x0 0x2000>;
 		};
 
 		dump_mem: mem_dump_region {
