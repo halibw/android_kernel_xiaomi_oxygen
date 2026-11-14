@@ -52,9 +52,6 @@
 
 #define MAX_CLIENTS 8
 
-extern struct snd_soc_dapm_widget_list *dapm_kcontrol_get_wlist(
-        const struct snd_kcontrol *kcontrol);
-
 static unsigned int tas2560_read(struct snd_soc_component *component,  unsigned int reg)
 {
 	struct tas2560_priv *pTAS2560 = snd_soc_component_get_drvdata(component);
@@ -129,14 +126,14 @@ static int tas2560_routing_get_audio_mixer(struct snd_kcontrol *kcontrol,
 static int tas2560_routing_put_audio_mixer(struct snd_kcontrol *kcontrol,
 			struct snd_ctl_elem_value *ucontrol)
 {
-	struct snd_soc_dapm_widget_list *wlist =
-					dapm_kcontrol_get_wlist(kcontrol);
-	struct snd_soc_dapm_widget *widget = wlist->widgets[0];
+	/* == wlist->widgets[0]->dapm, via the exported 5.4 helper */
+	struct snd_soc_dapm_context *dapm =
+					snd_soc_dapm_kcontrol_dapm(kcontrol);
 
 	if (ucontrol->value.integer.value[0]) {
-		snd_soc_dapm_mixer_update_power(widget->dapm, kcontrol, 1, NULL);
+		snd_soc_dapm_mixer_update_power(dapm, kcontrol, 1, NULL);
 	} else if (!ucontrol->value.integer.value[0]) {
-		snd_soc_dapm_mixer_update_power(widget->dapm, kcontrol, 0, NULL);
+		snd_soc_dapm_mixer_update_power(dapm, kcontrol, 0, NULL);
 	}
 
 	return 1;

@@ -47,8 +47,18 @@ enum snd_jack_types {
 	SND_JACK_OC_HPHL        = 0x0040,
 	SND_JACK_OC_HPHR        = 0x0080,
 	SND_JACK_UNSUPPORTED    = 0x0100,
-#endif
+	SND_JACK_MICROPHONE2    = 0x0200,
+	SND_JACK_ANC_HEADPHONE  = SND_JACK_HEADPHONE | SND_JACK_MICROPHONE |
+				  SND_JACK_MICROPHONE2,
 
+	/* Kept separate from switches to facilitate implementation */
+	SND_JACK_BTN_0		= 0x8000,
+	SND_JACK_BTN_1		= 0x4000,
+	SND_JACK_BTN_2		= 0x2000,
+	SND_JACK_BTN_3		= 0x1000,
+	SND_JACK_BTN_4		= 0x0800,
+	SND_JACK_BTN_5		= 0x0400,
+#else
 	/* Kept separate from switches to facilitate implementation */
 	SND_JACK_BTN_0		= 0x4000,
 	SND_JACK_BTN_1		= 0x2000,
@@ -56,10 +66,15 @@ enum snd_jack_types {
 	SND_JACK_BTN_3		= 0x0800,
 	SND_JACK_BTN_4		= 0x0400,
 	SND_JACK_BTN_5		= 0x0200,
+#endif
 };
 
 /* Keep in sync with definitions above */
+#ifdef CONFIG_AUDIO_QGKI
+#define SND_JACK_SWITCH_TYPES 10
+#else
 #define SND_JACK_SWITCH_TYPES 6
+#endif
 
 struct snd_jack {
 	struct list_head kctl_list;

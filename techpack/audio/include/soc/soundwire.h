@@ -11,6 +11,17 @@
 #include <linux/mod_devicetable.h>
 #include <linux/irqdomain.h>
 
+#ifndef SOUNDWIRE_NAME_SIZE
+/* msm-4.19 had these in <linux/mod_devicetable.h>, msm-5.4 does not */
+#define SOUNDWIRE_NAME_SIZE	32
+#define SOUNDWIRE_MODULE_PREFIX	"swr:"
+
+struct swr_device_id {
+	char name[SOUNDWIRE_NAME_SIZE];
+	kernel_ulong_t driver_data;	/* Data private to the driver */
+};
+#endif
+
 #define SWR_CLK_RATE_0P6MHZ       600000
 #define SWR_CLK_RATE_1P2MHZ      1200000
 #define SWR_CLK_RATE_2P4MHZ      2400000
