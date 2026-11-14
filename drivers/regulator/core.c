@@ -1604,7 +1604,6 @@ static const struct file_operations constraint_flags_fops = {
 #endif
 };
 
-#define REG_STR_SIZE	64
 
 static struct regulator *create_regulator(struct regulator_dev *rdev,
 					  struct device *dev,
@@ -1614,15 +1613,13 @@ static struct regulator *create_regulator(struct regulator_dev *rdev,
 	int err = 0;
 
 	if (dev) {
-		char buf[REG_STR_SIZE];
-		int size;
-
-		size = snprintf(buf, REG_STR_SIZE, "%s-%s",
-				dev->kobj.name, supply_name);
-		if (size >= REG_STR_SIZE)
-			return NULL;
-
-		supply_name = kstrdup(buf, GFP_KERNEL);
+		/*
+		 * No fixed REG_STR_SIZE limit here: long consumer names such
+		 * as "200f000.qcom,spmi:qcom,pm8953@1:analog-codec@f000-
+		 * cdc-vdd-mic-bias" made regulator_get() fail with -ENOMEM.
+		 */
+		supply_name = kasprintf(GFP_KERNEL, "%s-%s",
+					dev->kobj.name, supply_name);
 		if (supply_name == NULL)
 			return NULL;
 	} else {
