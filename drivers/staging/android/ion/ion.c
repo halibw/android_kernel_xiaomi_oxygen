@@ -26,6 +26,8 @@
 #include <linux/uaccess.h>
 
 #include "ion_private.h"
+#include "ion_legacy.h"
+#include "compat_ion.h"
 
 #define ION_CURRENT_ABI_VERSION  2
 
@@ -143,6 +145,11 @@ union ion_ioctl_arg {
 	struct ion_allocation_data allocation;
 	struct ion_heap_query query;
 	u32 ion_abi_version;
+#ifdef CONFIG_ION_LEGACY
+	struct ion_fd_data fd;
+	struct ion_old_allocation_data old_allocation;
+	struct ion_handle_data handle;
+#endif
 };
 
 static int validate_ioctl_arg(unsigned int cmd, union ion_ioctl_arg *arg)
@@ -161,9 +168,23 @@ static int validate_ioctl_arg(unsigned int cmd, union ion_ioctl_arg *arg)
 	return 0;
 }
 
+/* fix up the cases where the ioctl direction bits are incorrect */
+static unsigned int ion_ioctl_dir(unsigned int cmd)
+{
+	switch (cmd) {
+#ifdef CONFIG_ION_LEGACY
+	case ION_IOC_FREE:
+		return _IOC_WRITE;
+#endif
+	default:
+		return _IOC_DIR(cmd);
+	}
+}
+
 static long ion_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	int ret = 0;
+	unsigned int dir = ion_ioctl_dir(cmd);
 	union ion_ioctl_arg data;
 
 	if (_IOC_SIZE(cmd) > sizeof(data))
@@ -183,7 +204,7 @@ static long ion_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return ret;
 	}
 
-	if (!(_IOC_DIR(cmd) & _IOC_WRITE))
+	if (!(dir & _IOC_WRITE))
 		memset(&data, 0, sizeof(data));
 
 	switch (cmd) {
@@ -207,11 +228,47 @@ static long ion_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	case ION_IOC_ABI_VERSION:
 		data.ion_abi_version = ION_CURRENT_ABI_VERSION;
 		break;
+#ifdef CONFIG_ION_LEGACY
+	/*
+	 * Legacy v1 ABI (msm-4.19 "ion: Add compatibility with legacy Ion v1
+	 * ABI"): handles are dma-buf fds, so share/map/import are identity
+	 * mappings and buffers are freed when the last fd is closed.
+	 */
+	case ION_OLD_IOC_ALLOC:
+	{
+		int fd;
+
+		fd = ion_alloc_fd(data.old_allocation.len,
+				  data.old_allocation.heap_id_mask,
+				  data.old_allocation.flags);
+		if (fd < 0)
+			return fd;
+
+		data.old_allocation.handle = fd;
+
+		break;
+	}
+	case ION_IOC_FREE:
+		/*
+		 * libion probes the ABI with FREE(handle 0) and expects
+		 * -ENOTTY on 4.12+; keep new libion on the v2 ABI.
+		 */
+		if (!data.handle.handle)
+			ret = -ENOTTY;
+		break;
+	case ION_IOC_SHARE:
+	case ION_IOC_MAP:
+		data.fd.fd = data.fd.handle;
+		break;
+	case ION_IOC_IMPORT:
+		data.fd.handle = data.fd.fd;
+		break;
+#endif
 	default:
 		return -ENOTTY;
 	}
 
-	if (_IOC_DIR(cmd) & _IOC_READ) {
+	if (dir & _IOC_READ) {
 		if (copy_to_user((void __user *)arg, &data, _IOC_SIZE(cmd)))
 			return -EFAULT;
 	}
@@ -222,7 +279,11 @@ static const struct file_operations ion_fops = {
 	.owner          = THIS_MODULE,
 	.unlocked_ioctl = ion_ioctl,
 #ifdef CONFIG_COMPAT
+#ifdef CONFIG_ION_LEGACY
+	.compat_ioctl	= compat_ion_ioctl,
+#else
 	.compat_ioctl	= ion_ioctl,
+#endif
 #endif
 };
 
@@ -292,8 +353,16 @@ static int ion_assign_heap_id(struct ion_heap *heap, struct ion_device *dev)
 	 */
 	if (id_bit < 0) {
 		if (heap->id) {
+			/*
+			 * Userspace on this device is built against the 4.19
+			 * msm_ion_ids.h numbering (e.g. QSECOM 27 and
+			 * QSECOM_TA 19 are DMA heaps, CP_MM 8 is a custom
+			 * heap), which does not follow the GKI per-type id
+			 * ranges. Accept any explicit id; the ranges only
+			 * apply to automatically assigned ids below.
+			 */
 			id_bit = __ffs(heap->id);
-			if (id_bit < start_bit || id_bit > end_bit)
+			if (id_bit >= ION_NUM_MAX_HEAPS)
 				return -EINVAL;
 		} else {
 			id_bit = find_next_zero_bit(dev->heap_ids, end_bit + 1,

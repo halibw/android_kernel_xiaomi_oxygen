@@ -11,4 +11,12 @@ menuconfig ION
 	  If you're not using Android its probably safe to
 	  say N here.
 
+config ION_LEGACY
+	bool "Legacy ion"
+	depends on ION
+	help
+	  Support the pre-4.12 (v1) ION ioctl ABI used by older vendor
+	  blobs (e.g. libQSEEComAPI). Handles are mapped to dma-buf fds.
+	  If in doubt, say N.
+
 source "drivers/staging/android/ion/heaps/Kconfig"
