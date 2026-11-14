@@ -206,6 +206,56 @@ static struct power_supply_attr power_supply_attrs[] = {
 	POWER_SUPPLY_ATTR(MANUFACTURE_YEAR),
 	POWER_SUPPLY_ATTR(MANUFACTURE_MONTH),
 	POWER_SUPPLY_ATTR(MANUFACTURE_DAY),
+	/*
+	 * Legacy qcom properties carried in the enum by the 4.19 PMIC driver
+	 * ports. Every enum entry must have an attr: entries past the end of
+	 * this table are read out of bounds by add_prop_uevent(), and holes
+	 * have no sysfs node (e.g. battery/charging_enabled used by the
+	 * lineage health HAL).
+	 */
+	POWER_SUPPLY_ATTR(INPUT_CURRENT_NOW),
+	POWER_SUPPLY_ATTR(INPUT_CURRENT_MAX),
+	POWER_SUPPLY_ATTR(INPUT_CURRENT_SETTLED),
+	_POWER_SUPPLY_ATTR(REAL_TYPE, POWER_SUPPLY_TYPE_TEXT,
+			   ARRAY_SIZE(POWER_SUPPLY_TYPE_TEXT)),
+	POWER_SUPPLY_ATTR(USB_OTG),
+	POWER_SUPPLY_ATTR(CHARGE_NOW_RAW),
+	POWER_SUPPLY_ATTR(CHARGE_NOW_ERROR),
+	POWER_SUPPLY_ATTR(CAPACITY_RAW),
+	POWER_SUPPLY_ATTR(CHARGING_ENABLED),
+	POWER_SUPPLY_ATTR(BATTERY_CHARGING_ENABLED),
+	POWER_SUPPLY_ATTR(COOL_TEMP),
+	POWER_SUPPLY_ATTR(WARM_TEMP),
+	POWER_SUPPLY_ATTR(CHARGE_DONE),
+	POWER_SUPPLY_ATTR(HI_POWER),
+	POWER_SUPPLY_ATTR(SYSTEM_TEMP_LEVEL),
+	POWER_SUPPLY_ATTR(RESISTANCE),
+	POWER_SUPPLY_ATTR(RESISTANCE_ID),
+	POWER_SUPPLY_ATTR(FLASH_CURRENT_MAX),
+	POWER_SUPPLY_ATTR(FLASH_ACTIVE),
+	POWER_SUPPLY_ATTR(FLASH_TRIGGER),
+	POWER_SUPPLY_ATTR(RERUN_AICL),
+	POWER_SUPPLY_ATTR(RESTRICTED_CHARGING),
+	POWER_SUPPLY_ATTR(ALLOW_HVDCP3),
+	POWER_SUPPLY_ATTR(DP_DM),
+	POWER_SUPPLY_ATTR(SAFETY_TIMER_ENABLE),
+	POWER_SUPPLY_ATTR(CURRENT_CAPABILITY),
+	POWER_SUPPLY_ATTR(UPDATE_NOW),
+	POWER_SUPPLY_ATTR(SOC_REPORTING_READY),
+	POWER_SUPPLY_ATTR(IGNORE_FALSE_NEGATIVE_ISENSE),
+	POWER_SUPPLY_ATTR(SDP_CURRENT_MAX),
+	POWER_SUPPLY_ATTR(BATTERY_INFO),
+	POWER_SUPPLY_ATTR(BATTERY_INFO_ID),
+	POWER_SUPPLY_ATTR(PROFILE_STATUS),
+	POWER_SUPPLY_ATTR(ENABLE_JEITA_DETECTION),
+	POWER_SUPPLY_ATTR(ESR_COUNT),
+	POWER_SUPPLY_ATTR(CYCLE_COUNT_ID),
+	POWER_SUPPLY_ATTR(SAFETY_TIMER_EXPIRED),
+	POWER_SUPPLY_ATTR(BATTERY_TYPE),	/* const char *, see show */
+	POWER_SUPPLY_ATTR(MAX_PULSE_ALLOWED),
+	POWER_SUPPLY_ATTR(FORCE_TLIM),
+	POWER_SUPPLY_ATTR(TYPEC_MODE),
+	POWER_SUPPLY_ATTR(INPUT_CURRENT_LIMITED),
 	/* Properties of type `const char *' */
 	POWER_SUPPLY_ATTR(MODEL_NAME),
 	POWER_SUPPLY_ATTR(MANUFACTURER),
@@ -300,6 +350,7 @@ static ssize_t power_supply_show_property(struct device *dev,
 						&value, buf);
 		break;
 	case POWER_SUPPLY_PROP_MODEL_NAME ... POWER_SUPPLY_PROP_SERIAL_NUMBER:
+	case POWER_SUPPLY_PROP_BATTERY_TYPE:
 		ret = sprintf(buf, "%s\n", value.strval);
 		break;
 	default:
@@ -428,6 +479,11 @@ static int add_prop_uevent(struct device *dev, struct kobj_uevent_env *env,
 	struct power_supply_attr *pwr_attr;
 	struct device_attribute *dev_attr;
 	char *line;
+
+	if (WARN_ONCE(prop >= ARRAY_SIZE(power_supply_attrs) ||
+		      !power_supply_attrs[prop].prop_name,
+		      "power_supply: property %d has no sysfs attr\n", prop))
+		return 0;
 
 	pwr_attr = &power_supply_attrs[prop];
 	dev_attr = &pwr_attr->dev_attr;
