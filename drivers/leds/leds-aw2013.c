@@ -58,6 +58,7 @@ struct aw2013_led {
 	struct led_classdev cdev;
 	u32 num;
 	unsigned int imax;
+	bool blinking; /* hardware blink mode (LCFG.MD) enabled */
 };
 
 struct aw2013 {
@@ -179,6 +180,8 @@ static int aw2013_brightness_set(struct led_classdev *cdev,
 			goto error;
 		ret = regmap_update_bits(led->chip->regmap, AW2013_LCFG(num),
 					 AW2013_LCFG_MD, 0);
+		if (!ret)
+			led->blinking = false;
 	}
 	if (ret)
 		goto error;
@@ -252,12 +255,73 @@ static int aw2013_blink_set(struct led_classdev *cdev,
 
 	ret = regmap_update_bits(led->chip->regmap, AW2013_LCTR,
 				 AW2013_LCTR_LE(num), 0xFF);
+	if (!ret)
+		led->blinking = true;
 
 out:
 	mutex_unlock(&led->chip->mutex);
 
 	return ret;
 }
+
+/*
+ * "blink" attribute used by the oxygen lights HAL (/sys/class/leds/white/
+ * blink, as on the downstream Xiaomi kernels): writing non-zero starts
+ * hardware blinking at the default 1 Hz rate, writing 0 stops blinking and
+ * leaves the LED steady at its current brightness.
+ */
+static ssize_t blink_show(struct device *dev, struct device_attribute *attr,
+			  char *buf)
+{
+	struct led_classdev *cdev = dev_get_drvdata(dev);
+	struct aw2013_led *led = container_of(cdev, struct aw2013_led, cdev);
+
+	return sprintf(buf, "%d\n", led->blinking);
+}
+
+static ssize_t blink_store(struct device *dev, struct device_attribute *attr,
+			   const char *buf, size_t count)
+{
+	struct led_classdev *cdev = dev_get_drvdata(dev);
+	struct aw2013_led *led = container_of(cdev, struct aw2013_led, cdev);
+	unsigned long delay_on = 0, delay_off = 0;
+	unsigned long blink;
+	int ret;
+
+	ret = kstrtoul(buf, 0, &blink);
+	if (ret)
+		return ret;
+
+	if (blink) {
+		/*
+		 * 0/0 delays select aw2013_blink_set()'s 1 Hz default; the LED
+		 * core falls back to software blinking if the HW call fails.
+		 */
+		led_blink_set(cdev, &delay_on, &delay_off);
+		return count;
+	}
+
+	mutex_lock(&led->chip->mutex);
+	if (led->blinking && led->chip->enabled) {
+		ret = regmap_update_bits(led->chip->regmap,
+					 AW2013_LCFG(led->num),
+					 AW2013_LCFG_MD, 0);
+		if (!ret)
+			led->blinking = false;
+	} else {
+		led->blinking = false;
+	}
+	mutex_unlock(&led->chip->mutex);
+
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(blink);
+
+static struct attribute *aw2013_led_attrs[] = {
+	&dev_attr_blink.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(aw2013_led);
 
 static int aw2013_probe_dt(struct aw2013 *chip)
 {
@@ -299,6 +363,7 @@ static int aw2013_probe_dt(struct aw2013 *chip)
 
 		led->cdev.brightness_set_blocking = aw2013_brightness_set;
 		led->cdev.blink_set = aw2013_blink_set;
+		led->cdev.groups = aw2013_led_groups;
 
 		ret = devm_led_classdev_register_ext(&chip->client->dev,
 						     &led->cdev, &init_data);
