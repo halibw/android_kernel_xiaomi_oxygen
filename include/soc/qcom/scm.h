@@ -108,6 +108,8 @@ extern int scm_get_feat_version(u32 feat);
 extern bool is_scm_armv8(void);
 
 extern struct mutex scm_lmh_lock;
+/* defined in drivers/firmware/qcom_scm-smc.c, shared by both SCM drivers */
+extern struct mutex qcom_scm_lock;
 
 #else
 

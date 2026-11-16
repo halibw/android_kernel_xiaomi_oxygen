@@ -79,7 +79,12 @@ enum qcom_smc_convention {
 };
 
 static enum qcom_smc_convention qcom_smc_convention = SMC_CONVENTION_UNKNOWN;
-static DEFINE_MUTEX(qcom_scm_lock);
+/*
+ * Shared with the legacy scm_call2() driver (drivers/soc/qcom/scm.c): the
+ * msm8953 TZ cannot take yielding SMCs from two CPUs at once, so both SCM
+ * drivers must serialize on the same lock (msm-4.19 had a single driver).
+ */
+DEFINE_MUTEX(qcom_scm_lock);
 static bool has_queried;
 static DEFINE_SPINLOCK(query_lock);
 

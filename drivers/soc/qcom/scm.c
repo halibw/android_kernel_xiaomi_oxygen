@@ -27,7 +27,12 @@
 #define SCM_INTERRUPTED		1
 #define SCM_V2_EBUSY		-12
 
-static DEFINE_MUTEX(scm_lock);
+/*
+ * Serialize with drivers/firmware/qcom_scm (qseecom, PIL, arm-smmu, ...):
+ * concurrent yielding SMCs from both drivers make the msm8953 TZ fail one
+ * of them, e.g. IOMMU_SECURE_CFG -> SMMU access abort, or qseecom -5.
+ */
+#define scm_lock qcom_scm_lock
 
 /*
  * MSM8996 V2 requires a lock to protect against
