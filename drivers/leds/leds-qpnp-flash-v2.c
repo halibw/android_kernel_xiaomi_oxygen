@@ -1767,28 +1767,22 @@ static int qpnp_flash_led_regulator_control(struct led_classdev *led_cdev,
 	return 0;
 }
 
-int qpnp_flash_led_prepare(struct led_trigger *trig, int options,
-					int *max_current)
+static int qpnp_flash_led_prepare_v2(struct led_classdev *led_cdev,
+				     int options, int *max_current)
 {
-	struct led_classdev *led_cdev;
-	int rc;
+	struct qpnp_flash_led *led = dev_get_drvdata(led_cdev->dev->parent);
+	int i;
 
-	if (!trig) {
-		pr_err("Invalid led_trigger provided\n");
+	if ((options & QUERY_MAX_AVAIL_CURRENT) && !max_current)
 		return -EINVAL;
-	}
 
-	led_cdev = trigger_to_lcdev(trig);
-	if (!led_cdev) {
-		pr_err("Invalid led_cdev in trigger %s\n", trig->name);
-		return -EINVAL;
-	}
+	for (i = 0; i < led->num_snodes; i++)
+		if (led_cdev == &led->snode[i].cdev)
+			return qpnp_flash_led_regulator_control(led_cdev,
+							options, max_current);
 
-	rc = qpnp_flash_led_regulator_control(led_cdev, options, max_current);
-
-	return rc;
+	return -EINVAL;
 }
-EXPORT_SYMBOL(qpnp_flash_led_prepare);
 
 static void qpnp_flash_led_brightness_set(struct led_classdev *led_cdev,
 						enum led_brightness value)
@@ -3069,6 +3063,12 @@ static int qpnp_flash_led_probe(struct platform_device *pdev)
 	}
 
 	dev_set_drvdata(&pdev->dev, led);
+	rc = qpnp_flash_register_led_prepare(&pdev->dev,
+					     qpnp_flash_led_prepare_v2);
+	if (rc) {
+		j = 0;
+		goto sysfs_fail;
+	}
 
 	return 0;
 
@@ -3099,6 +3099,8 @@ static int qpnp_flash_led_remove(struct platform_device *pdev)
 {
 	struct qpnp_flash_led *led = dev_get_drvdata(&pdev->dev);
 	int i, j;
+
+	qpnp_flash_unregister_led_prepare(&pdev->dev);
 
 	for (i = 0; i < led->num_snodes; i++) {
 		for (j = 0; j < ARRAY_SIZE(qpnp_flash_led_attrs); j++)

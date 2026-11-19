@@ -170,13 +170,6 @@ enum current_ramp_steps {
 	RAMP_STEP_27US,
 };
 
-struct flash_data {
-        struct list_head link;
-        struct device *dev;
-        int (*func)(struct led_trigger *trig, int options,
-                                        int *max_current);
-};
-
 struct flash_regulator_data {
 	struct regulator	*regs;
 	const char		*reg_name;
@@ -1215,26 +1208,25 @@ error_regulator_enable:
 	return rc;
 }
 
-static int qpnp_flash_led_prepare_v1(struct led_trigger *trig, int options,
-					int *max_current)
+static int qpnp_flash_led_prepare_v1(struct led_classdev *led_cdev,
+				     int options, int *max_current)
 {
-	struct led_classdev *led_cdev = trigger_to_lcdev(trig);
 	struct flash_node_data *flash_node;
 	struct qpnp_flash_led *led;
 	int rc;
 
-	if (!led_cdev) {
-		pr_err("Invalid led_trigger provided\n");
-		return -EINVAL;
-	}
-
 	flash_node = container_of(led_cdev, struct flash_node_data, cdev);
 	led = dev_get_drvdata(&flash_node->pdev->dev);
 
-	if (!(options & FLASH_LED_PREPARE_OPTIONS_MASK)) {
+	if (flash_node->id != FLASH_LED_SWITCH ||
+	    !(options & FLASH_LED_PREPARE_OPTIONS_MASK)) {
 		dev_err(&led->pdev->dev, "Invalid options %d\n", options);
 		return -EINVAL;
 	}
+
+	if ((options & (QUERY_MAX_CURRENT | QUERY_MAX_AVAIL_CURRENT)) &&
+	    !max_current)
+		return -EINVAL;
 
 	if (options & ENABLE_REGULATOR) {
 		rc = flash_regulator_enable(led, flash_node, true);
@@ -1254,7 +1246,7 @@ static int qpnp_flash_led_prepare_v1(struct led_trigger *trig, int options,
 		}
 	}
 
-	if (options & QUERY_MAX_CURRENT) {
+	if (options & (QUERY_MAX_CURRENT | QUERY_MAX_AVAIL_CURRENT)) {
 		rc = qpnp_flash_led_get_max_avail_current(flash_node, led);
 		if (rc < 0) {
 			dev_err(&led->pdev->dev,
@@ -2437,24 +2429,6 @@ static int qpnp_flash_led_parse_common_dt(
 	return 0;
 }
 
-static LIST_HEAD(flash_common_data);
-static int qpnp_flash_register_led_prepare(struct device *dev, void *data)
-{
-        struct flash_data *flash_data;
-
-        flash_data = devm_kzalloc(dev, sizeof(struct flash_data),
-                                                GFP_KERNEL);
-        if (!flash_data)
-                return -ENOMEM;
-
-        flash_data->dev = dev;
-        flash_data->func = data;
-
-        list_add(&flash_data->link, &flash_common_data);
-
-        return 0;
-}
-
 static int qpnp_flash_led_probe(struct platform_device *pdev)
 {
 	struct qpnp_flash_led *led;
@@ -2657,14 +2631,11 @@ static int qpnp_flash_led_probe(struct platform_device *pdev)
 		goto error_led_debugfs;
 	}
 
-	rc = qpnp_flash_register_led_prepare(&pdev->dev,
-                                             qpnp_flash_led_prepare_v1);
-        if (rc < 0) {
-                pr_err("Failed to register flash_led_prepare, rc=%d\n", rc);
-                goto error_led_debugfs;
-        }
-
 	dev_set_drvdata(&pdev->dev, led);
+	rc = qpnp_flash_register_led_prepare(&pdev->dev,
+					     qpnp_flash_led_prepare_v1);
+	if (rc < 0)
+		goto error_led_debugfs;
 
 	return 0;
 
@@ -2691,6 +2662,8 @@ static int qpnp_flash_led_remove(struct platform_device *pdev)
 {
 	struct qpnp_flash_led *led  = dev_get_drvdata(&pdev->dev);
 	int i, j;
+
+	qpnp_flash_unregister_led_prepare(&pdev->dev);
 
 	for (i = led->num_leds - 1; i >= 0; i--) {
 		if (led->flash_node[i].reg_data) {
