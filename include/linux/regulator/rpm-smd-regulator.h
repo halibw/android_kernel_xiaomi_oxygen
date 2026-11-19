@@ -82,6 +82,11 @@ enum rpm_regulator_mode {
 	RPM_REGULATOR_MODE_HPM,
 };
 
+struct rpm_regulator *rpm_regulator_get(struct device *dev, const char *supply);
+void rpm_regulator_put(struct rpm_regulator *regulator);
+int rpm_regulator_set_mode(struct rpm_regulator *regulator,
+			   enum rpm_regulator_mode mode);
+
 #ifdef CONFIG_DEBUG_FS
 
 static void rpm_vreg_create_debugfs(struct rpm_regulator *reg);

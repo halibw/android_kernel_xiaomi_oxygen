@@ -48,36 +48,36 @@ static void msm_sensor_adjust_mclk(struct msm_camera_power_ctrl_t *ctrl)
 static void msm_sensor_misc_regulator(
 	struct msm_sensor_ctrl_t *sctrl, uint32_t enable)
 {
-	int32_t rc = 0;
+	struct rpm_regulator *reg = sctrl->misc_regulator;
+	const char *supply = sctrl->sensordata->misc_regulator;
+	int rc;
 
-	if (enable) {
-		sctrl->misc_regulator = (void *)rpm_regulator_get(
-			&sctrl->pdev->dev, sctrl->sensordata->misc_regulator);
-		if (sctrl->misc_regulator) {
-			rc = rpm_regulator_set_mode(sctrl->misc_regulator,
-				RPM_REGULATOR_MODE_HPM);
-			if (rc < 0) {
-				pr_err("%s: Failed to set for rpm regulator on %s: %d\n",
-					__func__,
-					sctrl->sensordata->misc_regulator, rc);
-				rpm_regulator_put(sctrl->misc_regulator);
-			}
-		} else {
-			pr_err("%s: Failed to vote for rpm regulator on %s: %d\n",
-				__func__,
-				sctrl->sensordata->misc_regulator, rc);
+	if (!IS_REACHABLE(CONFIG_REGULATOR_RPM_SMD))
+		return;
+
+	if (enable && !reg) {
+		reg = rpm_regulator_get(&sctrl->pdev->dev, supply);
+		if (IS_ERR(reg)) {
+			pr_err("Failed to get RPM regulator %s: %ld\n",
+				supply, PTR_ERR(reg));
+			return;
 		}
-	} else {
-		if (sctrl->misc_regulator) {
-			rc = rpm_regulator_set_mode(
-				(struct rpm_regulator *)sctrl->misc_regulator,
-				RPM_REGULATOR_MODE_AUTO);
-			if (rc < 0)
-				pr_err("%s: Failed to set for rpm regulator on %s: %d\n",
-					__func__,
-					sctrl->sensordata->misc_regulator, rc);
-			rpm_regulator_put(sctrl->misc_regulator);
+
+		rc = rpm_regulator_set_mode(reg, RPM_REGULATOR_MODE_HPM);
+		if (rc < 0) {
+			pr_err("Failed to vote HPM for RPM regulator %s: %d\n",
+				supply, rc);
+			rpm_regulator_put(reg);
+			return;
 		}
+		sctrl->misc_regulator = reg;
+	} else if (!enable && reg) {
+		rc = rpm_regulator_set_mode(reg, RPM_REGULATOR_MODE_AUTO);
+		if (rc < 0)
+			pr_err("Failed to vote AUTO for RPM regulator %s: %d\n",
+				supply, rc);
+		rpm_regulator_put(reg);
+		sctrl->misc_regulator = NULL;
 	}
 }
 

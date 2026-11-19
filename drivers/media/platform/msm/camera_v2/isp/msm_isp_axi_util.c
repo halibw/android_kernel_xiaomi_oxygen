@@ -11,6 +11,7 @@
  * GNU General Public License for more details.
  */
 #include <linux/io.h>
+#include <linux/timekeeping.h>
 #include <media/v4l2-subdev.h>
 #include <asm/div64.h>
 #include "msm_isp_util.h"
@@ -1316,14 +1317,14 @@ void msm_isp_start_avtimer(void)
 void msm_isp_get_avtimer_ts(
 		struct msm_isp_timestamp *time_stamp)
 {
-	struct timespec ts;
+	struct timespec64 ts;
 
 	pr_debug("%s: AVTimer driver not available using system time\n",
 		__func__);
 
-	get_monotonic_boottime(&ts);
+	ktime_get_boottime_ts64(&ts);
 	time_stamp->vt_time.tv_sec    = ts.tv_sec;
-	time_stamp->vt_time.tv_usec   = ts.tv_nsec/1000;
+	time_stamp->vt_time.tv_usec   = ts.tv_nsec / NSEC_PER_USEC;
 }
 #endif
 

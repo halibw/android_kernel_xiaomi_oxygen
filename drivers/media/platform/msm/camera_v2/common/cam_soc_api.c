@@ -25,7 +25,7 @@
 #include <linux/module.h>
 #include <linux/of_platform.h>
 #include <linux/msm-bus.h>
-#include <linux/clk.h>
+#include <linux/clk/qcom.h>
 #include "cam_soc_api.h"
 
 struct msm_cam_bus_pscale_data {
@@ -414,7 +414,7 @@ int msm_camera_set_clk_flags(struct clk *clk, unsigned long flags)
 
 	CDBG("clk : %pK, flags : %ld\n", clk, flags);
 
-	return clk_set_flags(clk, flags);
+	return qcom_clk_set_flags(clk, flags);
 }
 EXPORT_SYMBOL(msm_camera_set_clk_flags);
 

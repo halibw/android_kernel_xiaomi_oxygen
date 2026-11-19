@@ -571,6 +571,9 @@ int32_t msm_sensor_cci_i2c_util(struct msm_camera_i2c_client *client,
 	struct msm_camera_cci_ctrl cci_ctrl;
 
 	CDBG("%s line %d\n", __func__, __LINE__);
+	if (cci_cmd == MSM_CCI_INIT && !client->cci_client->cci_subdev)
+		client->cci_client->cci_subdev = msm_cci_get_subdev();
+
 	cci_ctrl.cmd = cci_cmd;
 	cci_ctrl.cci_info = client->cci_client;
 	rc = v4l2_subdev_call(client->cci_client->cci_subdev,

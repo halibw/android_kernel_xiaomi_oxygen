@@ -19,12 +19,23 @@
 #include <linux/clk.h>
 #include <linux/slab.h>
 #include <linux/interrupt.h>
+#include <linux/timekeeping.h>
 #include <soc/qcom/camera2.h>
 #include <media/msm_cam_sensor.h>
 #include <media/v4l2-ioctl.h>
 
 #define NO_SET_RATE -1
 #define INIT_RATE -2
+
+/* Keep the timeval layout used by the camera ioctls. */
+static inline void msm_camera_get_realtime(struct timeval *tv)
+{
+	struct timespec64 ts;
+
+	ktime_get_real_ts64(&ts);
+	tv->tv_sec = ts.tv_sec;
+	tv->tv_usec = ts.tv_nsec / NSEC_PER_USEC;
+}
 
 struct msm_gpio_set_tbl {
 	unsigned int gpio;

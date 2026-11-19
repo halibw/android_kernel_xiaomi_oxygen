@@ -120,8 +120,7 @@ static long msm_sensor_init_subdev_ioctl(struct v4l2_subdev *sd,
 		break;
 
 	default:
-		pr_err_ratelimited("default\n");
-		break;
+		return -ENOIOCTLCMD;
 	}
 
 	return rc;

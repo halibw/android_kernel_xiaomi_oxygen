@@ -1695,7 +1695,7 @@ static int msm_cpp_notify_frame_done(struct cpp_device *cpp_dev,
 	frame_qcmd = msm_dequeue(queue, list_frame, POP_FRONT);
 	if (frame_qcmd) {
 		processed_frame = frame_qcmd->command;
-		do_gettimeofday(&(processed_frame->out_time));
+		msm_camera_get_realtime(&processed_frame->out_time);
 		kfree(frame_qcmd);
 		event_qcmd = kzalloc(sizeof(struct msm_queue_cmd), GFP_ATOMIC);
 		if (!event_qcmd) {
@@ -2135,7 +2135,7 @@ static int msm_cpp_send_frame_to_hardware(struct cpp_device *cpp_dev,
 		}
 		msm_cpp_write(MSM_CPP_MSG_ID_TRAILER, cpp_dev->base);
 
-		do_gettimeofday(&(process_frame->in_time));
+		msm_camera_get_realtime(&process_frame->in_time);
 		rc = 0;
 	} else {
 		pr_err("process queue full. drop frame\n");

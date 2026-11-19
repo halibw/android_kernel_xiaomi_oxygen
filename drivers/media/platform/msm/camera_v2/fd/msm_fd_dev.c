@@ -780,7 +780,7 @@ static int msm_fd_qbuf(struct file *file, void *fh,
 	struct fd_ctx *ctx = msm_fd_ctx_from_fh(fh);
 
 	mutex_lock(&ctx->lock);
-	ret = vb2_qbuf(&ctx->vb2_q, pb);
+	ret = vb2_qbuf(&ctx->vb2_q, NULL, pb);
 	mutex_unlock(&ctx->lock);
 	return ret;
 
@@ -1092,84 +1092,56 @@ static int msm_fd_s_ctrl(struct file *file, void *fh, struct v4l2_control *a)
 	return 0;
 }
 
-/*
- * msm_fd_cropcap - V4l2 ioctl crop capabilities.
- * @file: Pointer to file struct.
- * @fh: V4l2 File handle.
- * @sub: Pointer to v4l2_cropcap struct need to be set.
- */
-static int msm_fd_cropcap(struct file *file, void *fh, struct v4l2_cropcap *a)
+static int msm_fd_g_selection(struct file *file, void *fh,
+	struct v4l2_selection *sel)
 {
 	struct fd_ctx *ctx = msm_fd_ctx_from_fh(fh);
 
-	if (!ctx->format.size) {
-		dev_err(ctx->fd_device->dev, "Cropcap fails format missing\n");
+	if (sel->type != V4L2_BUF_TYPE_VIDEO_OUTPUT || !ctx->format.size)
+		return -EINVAL;
+
+	switch (sel->target) {
+	case V4L2_SEL_TGT_COMPOSE_BOUNDS:
+		sel->r = (struct v4l2_rect) {
+			.width = ctx->format.size->width,
+			.height = ctx->format.size->height,
+		};
+		break;
+	case V4L2_SEL_TGT_COMPOSE_DEFAULT:
+	case V4L2_SEL_TGT_COMPOSE:
+		sel->r = ctx->format.crop;
+		break;
+	default:
 		return -EINVAL;
 	}
-
-	a->bounds.top = 0;
-	a->bounds.left = 0;
-	a->bounds.width = ctx->format.size->width;
-	a->bounds.height =  ctx->format.size->height;
-
-	a->defrect = ctx->format.crop;
-
-	a->pixelaspect.numerator = 1;
-	a->pixelaspect.denominator = 1;
 
 	return 0;
 }
 
-/*
- * msm_fd_g_crop - V4l2 ioctl get crop.
- * @file: Pointer to file struct.
- * @fh: V4l2 File handle.
- * @sub: Pointer to v4l2_crop struct need to be set.
- */
-static int msm_fd_g_crop(struct file *file, void *fh, struct v4l2_crop *crop)
+static int msm_fd_s_selection(struct file *file, void *fh,
+	struct v4l2_selection *sel)
 {
 	struct fd_ctx *ctx = msm_fd_ctx_from_fh(fh);
-
-	if (!ctx->format.size) {
-		dev_err(ctx->fd_device->dev, "Get crop, format missing!\n");
-		return -EINVAL;
-	}
-
-	crop->c = ctx->format.crop;
-
-	return 0;
-}
-
-/*
- * msm_fd_s_crop - V4l2 ioctl set crop.
- * @file: Pointer to file struct.
- * @fh: V4l2 File handle.
- * @sub: Pointer to v4l2_crop struct need to be set.
- */
-static int msm_fd_s_crop(struct file *file, void *fh,
-	const struct v4l2_crop *crop)
-{
-	struct fd_ctx *ctx = msm_fd_ctx_from_fh(fh);
+	const struct v4l2_rect *rect = &sel->r;
 	int min_face_size;
 
-	if (!ctx->format.size) {
-		dev_err(ctx->fd_device->dev, "Get crop, format missing!\n");
+	if (sel->type != V4L2_BUF_TYPE_VIDEO_OUTPUT ||
+	    sel->target != V4L2_SEL_TGT_COMPOSE || !ctx->format.size)
 		return -EINVAL;
-	}
 
-	/* First check that crop is valid */
 	min_face_size = msm_fd_min_size[ctx->settings.min_size_index];
 
-	if (crop->c.width < min_face_size || crop->c.height < min_face_size)
+	if (rect->width < min_face_size || rect->height < min_face_size)
 		return -EINVAL;
 
-	if (crop->c.width + crop->c.left > ctx->format.size->width)
+	if (rect->left < 0 || rect->top < 0)
 		return -EINVAL;
 
-	if (crop->c.height + crop->c.top > ctx->format.size->height)
+	if ((u64)rect->width + rect->left > ctx->format.size->width ||
+	    (u64)rect->height + rect->top > ctx->format.size->height)
 		return -EINVAL;
 
-	ctx->format.crop = crop->c;
+	ctx->format.crop = *rect;
 
 	return 0;
 }
@@ -1189,9 +1161,8 @@ static const struct v4l2_ioctl_ops fd_ioctl_ops = {
 	.vidioc_queryctrl         = msm_fd_guery_ctrl,
 	.vidioc_s_ctrl            = msm_fd_s_ctrl,
 	.vidioc_g_ctrl            = msm_fd_g_ctrl,
-	.vidioc_cropcap           = msm_fd_cropcap,
-	.vidioc_g_crop            = msm_fd_g_crop,
-	.vidioc_s_crop            = msm_fd_s_crop,
+	.vidioc_g_selection       = msm_fd_g_selection,
+	.vidioc_s_selection       = msm_fd_s_selection,
 	.vidioc_subscribe_event   = msm_fd_subscribe_event,
 	.vidioc_unsubscribe_event = msm_fd_unsubscribe_event,
 	.vidioc_default           = msm_fd_private_ioctl,
