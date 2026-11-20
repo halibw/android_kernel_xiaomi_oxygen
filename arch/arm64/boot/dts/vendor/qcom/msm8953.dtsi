@@ -178,8 +178,9 @@
 	};
 
 	aliases {
-		sdhc1 = &sdhc_1; /* SDC1 eMMC slot */
-		sdhc2 = &sdhc_2; /* SDC2 for SD card */
+		/* 5.4 mmc core uses the sdhc alias id as the host index: keep eMMC at mmc0/mmcblk0 (vendor librpmb hardcodes /dev/mmcblk0rpmb) */
+		sdhc0 = &sdhc_1; /* SDC1 eMMC slot */
+		sdhc1 = &sdhc_2; /* SDC2 for SD card */
 		i2c1 = &i2c_1;
 		i2c2 = &i2c_2;
 		i2c3 = &i2c_3;
