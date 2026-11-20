@@ -1340,7 +1340,7 @@ headers: $(version_h) scripts_unifdef uapi-asm-generic archheaders archscripts
 	$(Q)$(MAKE) $(hdr-inst)=include/uapi
 	$(Q)$(MAKE) $(hdr-inst)=arch/$(SRCARCH)/include/uapi
 	$(Q)for d in $(techpack-dirs); do \
-		$(MAKE) $(hdr-inst)=$$d/include/uapi; \
+		$(MAKE) $(hdr-inst)=$$d/include/uapi dst=usr/include/$${d##*/} || exit $$?; \
 	done
 
 # Deprecated. It is no-op now.

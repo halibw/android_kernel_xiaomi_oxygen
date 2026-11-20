@@ -5,9 +5,9 @@
 
 
 /* CONFIG GET/SET */
-#define CONFIG_CACHE			0
-#define CONFIG_SET			1
-#define CONFIG_GET			2
+#define AUDIO_EFFECT_CONFIG_CACHE			0
+#define AUDIO_EFFECT_CONFIG_SET			1
+#define AUDIO_EFFECT_CONFIG_GET			2
 
 /* CONFIG HEADER */
 /*
@@ -15,14 +15,14 @@
  * DEVICE,
  * NUM_COMMANDS,
  * COMMAND_ID_1,
- * CONFIG_CACHE/SET/GET,
+ * Audio effect command configuration state,
  * OFFSET_1,
  * LENGTH_1,
  * VALUES_1,
  * ...,
  * ...,
  * COMMAND_ID_2,
- * CONFIG_CACHE/SET/GET,
+ * Audio effect command configuration state,
  * OFFSET_2,
  * LENGTH_2,
  * VALUES_2,
