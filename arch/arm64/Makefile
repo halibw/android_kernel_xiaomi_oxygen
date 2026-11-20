@@ -159,6 +159,11 @@ Image: vmlinux
 Image.%: Image
 	$(Q)$(MAKE) $(build)=$(boot) $(boot)/$@
 
+ifeq ($(CONFIG_MACH_XIAOMI_OXYGEN),y)
+Image.gz-dtb: Image.gz vendor/qcom/oxygen/msm8953-oxygen.dtb
+	$(Q)$(MAKE) $(build)=$(boot) $(boot)/$@
+endif
+
 zinstall install:
 	$(Q)$(MAKE) $(build)=$(boot) $@
 
