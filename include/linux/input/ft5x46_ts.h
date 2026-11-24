@@ -108,6 +108,7 @@ struct ft5x46_data {
 	bool dbgdump;
 	unsigned int test_result;
 	bool irq_enabled;
+	bool irq_wake_enabled;
 	bool in_suspend;
 	struct delayed_work noise_filter_delayed_work;
 	u8 chip_id;

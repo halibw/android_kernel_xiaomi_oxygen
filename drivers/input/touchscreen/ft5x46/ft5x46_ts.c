@@ -149,6 +149,7 @@
 #define FT5X46_GESTURE_POINTS_HEADER	8
 #define FT5X46_GESTURE_UP		0x22
 #define FT5X46_GESTURE_DBLCLICK		0x24
+#define FT5X46_GESTURE_WAKE_MS		500
 
 #define FT5X46_INPUT_EVENT_START			0
 #define FT5X46_INPUT_EVENT_SENSITIVE_MODE_OFF		0
@@ -1019,6 +1020,7 @@ static int ft5x46_read_gesture(struct ft5x46_data *ft5x46)
 
 	if (buf[0] == FT5X46_GESTURE_UP || buf[0] == FT5X46_GESTURE_DBLCLICK) {
 		dev_info(ft5x46->dev, "input report key wakeup\n");
+		pm_wakeup_event(ft5x46->dev, FT5X46_GESTURE_WAKE_MS);
 		input_event(ft5x46->input, EV_KEY, KEY_WAKEUP, 1);
 		input_sync(ft5x46->input);
 		input_event(ft5x46->input, EV_KEY, KEY_WAKEUP, 0);
@@ -2551,13 +2553,20 @@ static void ft5x46_release_apk_debug_channel(struct ft5x46_data *ft5x46)
 int ft5x46_pm_suspend(struct device *dev)
 {
 	struct ft5x46_data *ft5x46 = dev_get_drvdata(dev);
+	int error;
 
-	if (ft5x46->wakeup_mode) {
-		dev_info(dev, "touch enable irq wake\n");
-		disable_irq(ft5x46->irq);
-		enable_irq_wake(ft5x46->irq);
+	if (!device_may_wakeup(dev) || !ft5x46->wakeup_mode ||
+	    !ft5x46->in_suspend || ft5x46->irq_wake_enabled)
+		return 0;
+
+	/* GPIO65 must remain unmasked for a gesture to wake the system. */
+	error = enable_irq_wake(ft5x46->irq);
+	if (error) {
+		dev_err(dev, "failed to enable gesture IRQ wake: %d\n", error);
+		return error;
 	}
 
+	ft5x46->irq_wake_enabled = true;
 	return 0;
 }
 EXPORT_SYMBOL_GPL(ft5x46_pm_suspend);
@@ -2565,13 +2574,18 @@ EXPORT_SYMBOL_GPL(ft5x46_pm_suspend);
 int ft5x46_pm_resume(struct device *dev)
 {
 	struct ft5x46_data *ft5x46 = dev_get_drvdata(dev);
+	int error;
 
-	if (ft5x46->wakeup_mode) {
-		dev_info(dev, "touch disable irq wake\n");
-		disable_irq_wake(ft5x46->irq);
-		enable_irq(ft5x46->irq);
+	if (!ft5x46->irq_wake_enabled)
+		return 0;
+
+	error = disable_irq_wake(ft5x46->irq);
+	if (error) {
+		dev_err(dev, "failed to disable gesture IRQ wake: %d\n", error);
+		return error;
 	}
 
+	ft5x46->irq_wake_enabled = false;
 	return 0;
 }
 EXPORT_SYMBOL_GPL(ft5x46_pm_resume);

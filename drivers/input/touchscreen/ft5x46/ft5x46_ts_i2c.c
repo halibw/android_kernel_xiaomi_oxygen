@@ -195,30 +195,10 @@ static struct of_device_id ft5x46_match_table[] = {
 #endif
 
 #ifdef CONFIG_PM
-static int ft5x46_i2c_suspend(struct device *dev)
-{
-	int ret = 0;
-
-	if (device_may_wakeup(dev))
-		ret = ft5x46_pm_suspend(dev);
-
-	return ret;
-}
-
-static int ft5x46_i2c_resume(struct device *dev)
-{
-	int ret = 0;
-
-	if (device_may_wakeup(dev))
-		ret = ft5x46_pm_resume(dev);
-
-	return ret;
-}
-
 static const struct dev_pm_ops ft5x46_i2c_pm_ops = {
 #ifndef CONFIG_HAS_EARLYSUSPEND
-	.suspend        = ft5x46_i2c_suspend,
-	.resume         = ft5x46_i2c_resume,
+	.suspend        = ft5x46_pm_suspend,
+	.resume         = ft5x46_pm_resume,
 #endif
 };
 #endif
