@@ -8599,7 +8599,7 @@ typedef void  (*WDI_IbssPeerInfoReqCb)(WDI_IbssPeerInfoRspParams *pInfoRspParams
   RETURN VALUE
     The result code associated with performing the operation
 ---------------------------------------------------------------------------*/
-typedef void (*WDI_SetBatchScanCb)(void *pData, WDI_SetBatchScanRspType *pRsp);
+typedef void (*WDI_SetBatchScanCb)(WDI_SetBatchScanRspType *pRsp, void *pData);
 
 #endif
 
@@ -8638,7 +8638,7 @@ typedef void  (*WDI_SetSpoofMacAddrRspCb)(
 typedef void  (*WDI_FWStatsGetRspCb)(WDI_Status status,void *fwStatsResp,
                                          void *pUserData);
 
-typedef void  (*WDI_EncryptMsgRspCb)(wpt_uint8 status, void *pEventData, void* pUserData);
+typedef void (*WDI_EncryptMsgRspCb)(WDI_Status status, void *pEventData, void *pUserData);
 typedef void  (*WDI_FWLoggingInitRspCb)(
                         WDI_FWLoggingInitRspParamType *wdiRsp, void *pUserData);
 typedef void  (*WDI_GetFrameLogRspCb)(

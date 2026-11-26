@@ -498,7 +498,7 @@ void hdd_mon_tx_work_queue(struct work_struct *work)
    vos_ssr_unprotect(__func__);
 }
 
-int hdd_mon_hard_start_xmit(struct sk_buff *skb, struct net_device *dev)
+netdev_tx_t hdd_mon_hard_start_xmit(struct sk_buff *skb, struct net_device *dev)
 {
    VOS_TRACE( VOS_MODULE_ID_HDD_DATA, VOS_TRACE_LEVEL_ERROR,
            "%s: Packet Rcvd at Monitor interface,"
@@ -615,7 +615,7 @@ void hdd_dump_dhcp_pkt(struct sk_buff *skb, int path)
    @return         : NET_XMIT_DROP if packets are dropped
                    : NET_XMIT_SUCCESS if packet is enqueued succesfully
    ===========================================================================*/
- int hdd_ibss_hard_start_xmit(struct sk_buff *skb, struct net_device *dev)
+ netdev_tx_t hdd_ibss_hard_start_xmit(struct sk_buff *skb, struct net_device *dev)
  {
     VOS_STATUS status;
     WLANTL_ACEnumType ac;
@@ -1102,7 +1102,7 @@ int __hdd_hard_start_xmit(struct sk_buff *skb, struct net_device *dev)
    return NETDEV_TX_OK;
 }
 
-int hdd_hard_start_xmit(struct sk_buff *skb, struct net_device *dev)
+netdev_tx_t hdd_hard_start_xmit(struct sk_buff *skb, struct net_device *dev)
 {
 	int ret;
 	vos_ssr_protect(__func__);

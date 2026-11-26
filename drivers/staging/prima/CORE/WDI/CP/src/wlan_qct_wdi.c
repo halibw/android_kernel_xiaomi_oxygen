@@ -38064,7 +38064,7 @@ WDI_ProcessEncryptMsgReq
   wpt_uint8*                   pSendBuffer         = NULL;
   wpt_uint16                   usDataOffset        = 0;
   wpt_uint16                   usSendSize          = 0;
-  WDI_EncryptMsgRspCb*         wdiEncMsgCb;
+  WDI_EncryptMsgRspCb          wdiEncMsgCb;
   tSetEncryptedDataParams     *pHalEncryptDataReq;
   wpt_pkt80211 *pkt = NULL;
 
@@ -38080,7 +38080,7 @@ WDI_ProcessEncryptMsgReq
      return WDI_STATUS_E_FAILURE;
   }
 
-  wdiEncMsgCb = (WDI_EncryptMsgRspCb*)pEventData->pCBfnc;
+  wdiEncMsgCb = (WDI_EncryptMsgRspCb)pEventData->pCBfnc;
 
   /*-----------------------------------------------------------------------
     Get message buffer

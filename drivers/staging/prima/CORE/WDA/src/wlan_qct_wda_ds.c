@@ -78,12 +78,7 @@ when        who          what, where, why
 #define WDA_HI_FLOW_MASK 0xF0
 #define WDA_LO_FLOW_MASK 0x0F
 
-static v_VOID_t 
-WDA_DS_TxCompleteCB
-(
- v_PVOID_t pvosGCtx, 
- v_PVOID_t pFrameDataBuff
-);
+static void WDA_DS_TxCompleteCB(void *pvosGCtx, wpt_packet *pFrame);
 
 
 #ifdef WLAN_PERF
@@ -246,8 +241,8 @@ VOS_STATUS WDA_DS_Register
   wdaContext->pfnTxCompleteCallback = pfnTxCompleteCallback;
 
   wdiStatus = WDI_DS_Register( wdaContext->pWdiContext,
-                               (WDI_DS_TxCompleteCallback)WDA_DS_TxCompleteCB,
-                               (WDI_DS_RxPacketCallback)pfnRxPacketCallback,
+                               WDA_DS_TxCompleteCB,
+                               pfnRxPacketCallback,
                                WDA_DS_TxFlowControlCallback,
                                WDA_DS_RxLogCallback,
                                pvosGCtx );
@@ -1239,12 +1234,7 @@ WDA_DS_GetTxFlowMask
    return VOS_STATUS_SUCCESS;
 }
 
-v_VOID_t 
-WDA_DS_TxCompleteCB
-(
- v_PVOID_t pvosGCtx, 
- v_PVOID_t pFrameDataBuff
-)
+static void WDA_DS_TxCompleteCB(void *pvosGCtx, wpt_packet *pFrame)
 {
   tWDA_CbContext*        wdaContext = NULL;
   WDI_DS_TxMetaInfoType* pTxMetadata;
@@ -1255,7 +1245,7 @@ WDA_DS_TxCompleteCB
     Sanity check
     ------------------------------------------------------------------------*/
 
-  if ( ( NULL == pvosGCtx ) || ( NULL == pFrameDataBuff ) )
+  if ( ( NULL == pvosGCtx ) || ( NULL == pFrame ) )
   {
     VOS_TRACE( VOS_MODULE_ID_WDA, VOS_TRACE_LEVEL_ERROR,
                "WDA: Invalid parameter sent on WDA_DS_TxCompleteCB" );
@@ -1271,12 +1261,12 @@ WDA_DS_TxCompleteCB
   }
 
   // extract metadata from PAL packet
-  pTxMetadata = WDI_DS_ExtractTxMetaData( (wpt_packet*)pFrameDataBuff );
+  pTxMetadata = WDI_DS_ExtractTxMetaData(pFrame);
   
   if ( eWLAN_PAL_STATUS_SUCCESS == pTxMetadata->txCompleteStatus )
     vosStatus = VOS_STATUS_SUCCESS;
   else 
     vosStatus = VOS_STATUS_E_FAILURE;
 
-  wdaContext->pfnTxCompleteCallback( pvosGCtx, pFrameDataBuff, vosStatus );
+  wdaContext->pfnTxCompleteCallback(pvosGCtx, (vos_pkt_t *)pFrame, vosStatus);
 }

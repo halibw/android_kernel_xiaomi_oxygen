@@ -571,8 +571,9 @@ ip_set_put_comment(struct sk_buff *skb, const struct ip_set_comment *comment)
  * of the set data anymore.
  */
 static inline void
-ip_set_comment_free(struct ip_set *set, struct ip_set_comment *comment)
+ip_set_comment_free(struct ip_set *set, void *ext)
 {
+	struct ip_set_comment *comment = ext;
 	struct ip_set_comment_rcu *c;
 
 	c = rcu_dereference_protected(comment->c, 1);

@@ -5420,12 +5420,12 @@ int __iw_get_essid(struct net_device *dev,
 
 int iw_get_essid(struct net_device *dev,
                  struct iw_request_info *info,
-                 struct iw_point *dwrq, char *extra)
+                 union iwreq_data *wrqu, char *extra)
 {
    int ret;
 
    vos_ssr_protect(__func__);
-   ret = __iw_get_essid(dev, info, dwrq, extra);
+   ret = __iw_get_essid(dev, info, &wrqu->essid, extra);
    vos_ssr_unprotect(__func__);
 
    return ret;

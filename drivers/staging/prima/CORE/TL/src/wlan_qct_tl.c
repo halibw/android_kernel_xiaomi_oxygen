@@ -764,6 +764,11 @@ WLANTL_Open
   return VOS_STATUS_SUCCESS;
 }/* WLANTL_Open */
 
+static void WLANTL_RxPacketCB(void *pvosGCtx, wpt_packet *pFrame)
+{
+  WLANTL_RxFrames(pvosGCtx, (vos_pkt_t *)pFrame);
+}
+
 /*==========================================================================
 
   FUNCTION    WLANTL_Start
@@ -827,7 +832,7 @@ WLANTL_Start
   tlTraceInit();
   vosStatus = WDA_DS_Register( pvosGCtx, 
                           WLANTL_TxComp, 
-                          WLANTL_RxFrames,
+                          WLANTL_RxPacketCB,
                           WLANTL_GetFrames, 
                           WLANTL_ResourceCB,
                           WDA_TLI_MIN_RES_DATA, 

@@ -583,7 +583,7 @@ xmit_done:
    return os_status;
 }
 
-int hdd_softap_hard_start_xmit(struct sk_buff *skb, struct net_device *dev)
+netdev_tx_t hdd_softap_hard_start_xmit(struct sk_buff *skb, struct net_device *dev)
 {
 	int ret;
 	vos_ssr_protect(__func__);

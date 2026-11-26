@@ -9330,10 +9330,8 @@ eHalStatus sme_HandleChangeCountryCode(tpAniSirGlobal pMac,  void *pMsgBuf)
    csrScanFilterResults(pMac);
 
 #endif
-   if( pMsg->changeCCCallback )
-   {
-      ((tSmeChangeCountryCallback)(pMsg->changeCCCallback))((void *)pMsg->pDevContext);
-   }
+   if (pMsg->changeCCCallback)
+      pMsg->changeCCCallback(pMsg->pDevContext);
 
    return eHAL_STATUS_SUCCESS;
 }

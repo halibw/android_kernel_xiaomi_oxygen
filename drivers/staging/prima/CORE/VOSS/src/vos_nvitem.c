@@ -4282,11 +4282,11 @@ VOS_STATUS vos_nv_getRegDomainFromCountryCode( v_REGDOMAIN_t *pRegDomain,
 /* FUNCTION: vos_nv_change_country_code_cb
 *  to wait for contry code completion
 */
-void* vos_nv_change_country_code_cb(void *pAdapter)
+static void vos_nv_change_country_code_cb(void *context)
 {
-   struct completion *change_code_cng = pAdapter;
-   complete(change_code_cng);
-   return NULL;
+   struct completion *change_country_code = context;
+
+   complete(change_country_code);
 }
 
 /*
@@ -4360,7 +4360,6 @@ int __wlan_hdd_crda_reg_notifier(struct wiphy *wiphy,
        * set to eSIR_FALSE (hint is from nl80211 and thus
        * no need to notify nl80211 back)*/
        status = sme_ChangeCountryCode(pHddCtx->hHal,
-                                   (void *)(tSmeChangeCountryCallback)
                                    vos_nv_change_country_code_cb,
                                    ccode,
                                    &change_country_code,

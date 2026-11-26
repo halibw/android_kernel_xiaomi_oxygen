@@ -2647,10 +2647,9 @@ handle_failure:
  *
  * Return: None
  */
-void wda_dhcp_server_offload_rsp_callback(wdi_dhcp_server_offload_rsp_param_t*
-					  wdi_rsp,
-					  void* user_data)
+void wda_dhcp_server_offload_rsp_callback(void *event_data, void *user_data)
 {
+	wdi_dhcp_server_offload_rsp_param_t *wdi_rsp = event_data;
 	tWDA_ReqParams *wda_params = (tWDA_ReqParams *)user_data;
 	sir_dhcp_srv_offload_info_t *dhcp_srv_offload_info;
 	VOS_STATUS status;
@@ -2714,10 +2713,9 @@ void wda_dhcp_server_offload_rsp_callback(wdi_dhcp_server_offload_rsp_param_t*
  *
  * Return: None
  */
-void wda_mdns_enable_rsp_callback(wdi_mdns_enable_offload_rsp_param_t*
-                  wdi_rsp,
-                  void* user_data)
+void wda_mdns_enable_rsp_callback(void *event_data, void *user_data)
 {
+    wdi_mdns_enable_offload_rsp_param_t *wdi_rsp = event_data;
     tWDA_ReqParams *wda_params = (tWDA_ReqParams *)user_data;
     sir_mdns_offload_info_t *mdns_offload_info;
     VOS_STATUS status;
@@ -2781,10 +2779,9 @@ void wda_mdns_enable_rsp_callback(wdi_mdns_enable_offload_rsp_param_t*
  *
  * Return: None
  */
-void wda_mdns_fqdn_rsp_callback(wdi_mdns_set_fqdn_rsp_param_t*
-                wdi_rsp,
-                void* user_data)
+void wda_mdns_fqdn_rsp_callback(void *event_data, void *user_data)
 {
+    wdi_mdns_set_fqdn_rsp_param_t *wdi_rsp = event_data;
     tWDA_ReqParams *wda_params = (tWDA_ReqParams *)user_data;
     sir_mdns_fqdn_info_t *mdns_fqdn_info;
     VOS_STATUS status;
@@ -2848,12 +2845,9 @@ void wda_mdns_fqdn_rsp_callback(wdi_mdns_set_fqdn_rsp_param_t*
  *
  * Return: None
  */
-void wda_mdns_resp_rsp_callback
-(
- wdi_mdns_set_rsp_param_t*
- wdi_rsp,
- void* user_data)
+void wda_mdns_resp_rsp_callback(void *event_data, void *user_data)
 {
+    wdi_mdns_set_rsp_param_t *wdi_rsp = event_data;
     tWDA_ReqParams *wda_params = (tWDA_ReqParams *)user_data;
     sir_mdns_resp_info_t *mdns_resp_info;
     VOS_STATUS status;
@@ -2917,12 +2911,9 @@ void wda_mdns_resp_rsp_callback
  *
  * Return: None
  */
-void wda_get_stats_rsp_callback
-(
- wdi_mdns_stats_rsp_param_t*
- wdi_rsp,
- void* user_data)
+void wda_get_stats_rsp_callback(void *event_data, void *user_data)
 {
+    wdi_mdns_stats_rsp_param_t *wdi_rsp = event_data;
     tWDA_ReqParams *wda_params = (tWDA_ReqParams *)user_data;
     sir_get_mdns_stats_info_t *mdns_stats_info;
     VOS_STATUS status;
@@ -6539,9 +6530,9 @@ void WDA_GetFrameLogRspCallback(WDI_GetFrameLogRspParamType* wdiRsp,
  * FUNCTION: WDA_RssiMonitorStopRspCallback
  * recieves Rssi Monitor stop response from FW
  */
-void WDA_RssiMonitorStopRspCallback(WDI_RssiMonitorStopRspParamType *wdiRsp,
-                                                            void* pUserData)
+void WDA_RssiMonitorStopRspCallback(void *event_data, void *pUserData)
 {
+   WDI_RssiMonitorStopRspParamType *wdiRsp = event_data;
    tWDA_ReqParams *pWdaParams = (tWDA_ReqParams *)pUserData;
    tSirRssiMonitorReq *pRssiMonitorReqParams;
 
@@ -6590,9 +6581,9 @@ void WDA_RssiMonitorStopRspCallback(WDI_RssiMonitorStopRspParamType *wdiRsp,
  * FUNCTION: WDA_RssiMonitorStartRspCallback
  * recieves Rssi Monitor start response from FW
  */
-void WDA_RssiMonitorStartRspCallback(WDI_RssiMonitorStartRspParamType* wdiRsp,
-                                                            void* pUserData)
+void WDA_RssiMonitorStartRspCallback(void *event_data, void *pUserData)
 {
+   WDI_RssiMonitorStartRspParamType *wdiRsp = event_data;
    tWDA_ReqParams *pWdaParams = (tWDA_ReqParams *)pUserData;
    tSirRssiMonitorReq *pRssiMonitorReqParams;
 
@@ -11593,7 +11584,7 @@ VOS_STATUS WDA_ProcessStartRssiMonitorReq(tWDA_CbContext *pWDA,
    pWdaParams->wdaWdiApiMsgParam = (void *)wdiRssiMonitorInfo;
 
    wstatus = WDI_StartRssiMonitorReq(wdiRssiMonitorInfo,
-                       (WDI_RssiMonitorStartRspCb)WDA_RssiMonitorStartRspCallback,
+                       WDA_RssiMonitorStartRspCallback,
                         pWdaParams);
    if(IS_WDI_STATUS_FAILURE(wstatus))
    {
@@ -11663,7 +11654,7 @@ VOS_STATUS WDA_ProcessStopRssiMonitorReq(tWDA_CbContext *pWDA,
    pWdaParams->wdaWdiApiMsgParam = (void *)wdiRssiMonitorInfo;
 
    wstatus = WDI_StopRssiMonitorReq(wdiRssiMonitorInfo,
-                       (WDI_RssiMonitorStopRspCb)WDA_RssiMonitorStopRspCallback,
+                       WDA_RssiMonitorStopRspCallback,
                         pWdaParams);
    if(IS_WDI_STATUS_FAILURE(wstatus))
    {
@@ -14781,7 +14772,7 @@ VOS_STATUS WDA_ProcessSetBatchScanReq(tWDA_CbContext *pWDA,
    pWdaParams->wdaMsgParam = pSetBatchScanReq;
 
    status = WDI_SetBatchScanReq(pWdiSetBatchScanReq, pWdaParams,
-                (WDI_SetBatchScanCb)WDA_SetBatchScanRespCallback);
+                WDA_SetBatchScanRespCallback);
    if (IS_WDI_STATUS_FAILURE(status))
    {
       VOS_TRACE( VOS_MODULE_ID_WDA, VOS_TRACE_LEVEL_ERROR,
@@ -16486,8 +16477,7 @@ static int wda_process_dhcpserver_offload_req(tWDA_CbContext *wda_handle,
 	wda_params->wdaWdiApiMsgParam = (void *)dhcp_info;
 
 	wstatus = wdi_process_dhcpserver_offload_req(dhcp_info,
-					(wdi_dhcp_srv_offload_rsp_cb)
-					 wda_dhcp_server_offload_rsp_callback,
+					wda_dhcp_server_offload_rsp_callback,
 					 wda_params);
 	if(IS_WDI_STATUS_FAILURE(wstatus))
 	{
@@ -16565,8 +16555,7 @@ wda_set_mdns_offload_req(tWDA_CbContext *wda_handle,
     wda_params->wdaWdiApiMsgParam = (void *)mdns_info;
 
     wstatus = wdi_set_mdns_offload_req(mdns_info,
-                    (wdi_mdns_enable_rsp_cb)
-                     wda_mdns_enable_rsp_callback,
+                    wda_mdns_enable_rsp_callback,
                      wda_params);
     if(IS_WDI_STATUS_FAILURE(wstatus))
     {
@@ -16647,8 +16636,7 @@ wda_set_mdns_fqdn_req(tWDA_CbContext *wda_handle,
     wda_params->wdaWdiApiMsgParam = (void *)fqdn_info;
 
     wstatus = wdi_set_mdns_fqdn_req(fqdn_info,
-                    (wdi_mdns_fqdn_rsp_cb)
-                     wda_mdns_fqdn_rsp_callback,
+                    wda_mdns_fqdn_rsp_callback,
                      wda_params);
     if(IS_WDI_STATUS_FAILURE(wstatus))
     {
@@ -16728,8 +16716,7 @@ wda_set_mdns_response_req(tWDA_CbContext *wda_handle,
     wda_params->wdaWdiApiMsgParam = (void *)rsp_info;
 
     wstatus = wdi_set_mdns_response_req(rsp_info,
-                    (wdi_mdns_resp_rsp_cb)
-                     wda_mdns_resp_rsp_callback,
+                    wda_mdns_resp_rsp_callback,
                      wda_params);
     if(IS_WDI_STATUS_FAILURE(wstatus))
     {
@@ -16805,8 +16792,7 @@ wda_get_mdns_stats_req(tWDA_CbContext *wda_handle,
     wda_params->wdaWdiApiMsgParam = (void *)status_info;
 
     wstatus = wdi_get_mdns_stats_req(status_info,
-                    (wdi_get_stats_rsp_cb)
-                     wda_get_stats_rsp_callback,
+                    wda_get_stats_rsp_callback,
                      wda_params);
     if(IS_WDI_STATUS_FAILURE(wstatus))
     {
@@ -23188,7 +23174,7 @@ VOS_STATUS WDA_ProcessEncryptMsgReq(tWDA_CbContext *pWDA,
     pWdaParams->wdaWdiApiMsgParam = NULL;
 
     status = WDI_EncryptMsgReq((void *)wdaRequest,
-            (WDI_EncryptMsgRspCb)WDA_EncryptMsgRspCallback,
+            WDA_EncryptMsgRspCallback,
             (void *)pWdaParams);
     if (IS_WDI_STATUS_FAILURE(status))
     {
@@ -23357,7 +23343,8 @@ VOS_STATUS WDA_ProcessEnableDisableCAEventInd(tWDA_CbContext *pWDA, tANI_U8 val)
     NONE
 
 ===========================================================================*/
-void WDA_WifiConfigSetRspCallback(void *pEventData, void* pUserData)
+void WDA_WifiConfigSetRspCallback(WDI_WifconfigSetRsp *pEventData,
+                                  void *pUserData)
 {
    tWDA_ReqParams *pWdaParams = (tWDA_ReqParams *)pUserData;
 
@@ -23447,7 +23434,7 @@ VOS_STATUS  WDA_ProcessWifiConfigReq(tWDA_CbContext *pWDA,
   pWdaParams->wdaWdiApiMsgParam = (void *)pwdiWifConfigSetReqParams;
 
   wstatus = WDI_WifiConfigSetReq(pwdiWifConfigSetReqParams,
-                      (WDI_WifiConfigSetRspCb)WDA_WifiConfigSetRspCallback,
+                      WDA_WifiConfigSetRspCallback,
                        pWdaParams);
   if(IS_WDI_STATUS_FAILURE(wstatus))
   {
@@ -23649,9 +23636,9 @@ VOS_STATUS WDA_ProcessBcnMissPenaltyCount(tWDA_CbContext *pWDA,
  * @user_data: pointer to user data
  * Returns: None
  */
-void WDA_CapTsfRspCb (wdi_cap_tsf_rsp_t *wdi_rsp, void *user_data)
+void WDA_CapTsfRspCb(void *event_data, void *user_data)
 {
-
+    wdi_cap_tsf_rsp_t *wdi_rsp = event_data;
     tWDA_ReqParams *wda_params = (tWDA_ReqParams *)user_data;
     tSirCapTsfParams *cap_tsf_params;
     struct stsf *stsf_temp;
@@ -23719,9 +23706,9 @@ void WDA_CapTsfRspCb (wdi_cap_tsf_rsp_t *wdi_rsp, void *user_data)
  * @user_data: pointer to user data
  * Returns: None
  */
-void WDA_GetTsfRspCb (wdi_cap_tsf_rsp_t *wdi_rsp, void *user_data)
+void WDA_GetTsfRspCb(void *event_data, void *user_data)
 {
-
+    wdi_cap_tsf_rsp_t *wdi_rsp = event_data;
     tWDA_ReqParams *wda_params = (tWDA_ReqParams *)user_data;
     tSirCapTsfParams *cap_tsf_params;
     struct stsf *stsf_temp;
@@ -23834,7 +23821,7 @@ VOS_STATUS WDA_ProcessCapTsfReq(tWDA_CbContext *pWDA, tSirCapTsfParams *params)
     pWdaParams->wdaWdiApiMsgParam = (void *)pWDICapTsfReqType;
 
     status = wdi_process_cap_tsf_req(pWDICapTsfReqType,
-                                     (wdi_tsf_rsp_cb)WDA_CapTsfRspCb,
+                                     WDA_CapTsfRspCb,
                                       pWdaParams);
 
     if(IS_WDI_STATUS_FAILURE(status))
@@ -23899,7 +23886,7 @@ VOS_STATUS WDA_ProcessGetTsfReq(tWDA_CbContext *pWDA, tSirCapTsfParams *params)
     pWdaParams->wdaWdiApiMsgParam = (void *)pWDIGetTsfReqType;
 
     status = wdi_process_get_tsf_req(pWDIGetTsfReqType,
-                                     (wdi_tsf_rsp_cb)WDA_GetTsfRspCb,
+                                     WDA_GetTsfRspCb,
                                       pWdaParams);
 
     if(IS_WDI_STATUS_FAILURE(status))

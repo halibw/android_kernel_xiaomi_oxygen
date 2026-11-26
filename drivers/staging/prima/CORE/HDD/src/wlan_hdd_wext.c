@@ -1615,12 +1615,12 @@ static int __iw_get_name(struct net_device *dev,
 
 static int iw_get_name(struct net_device *dev,
                        struct iw_request_info *info,
-                       char *wrqu, char *extra)
+                       union iwreq_data *wrqu, char *extra)
 {
     int ret;
 
     vos_ssr_protect(__func__);
-    ret = __iw_get_name(dev, info, wrqu, extra);
+    ret = __iw_get_name(dev, info, wrqu->name, extra);
     vos_ssr_unprotect(__func__);
 
     return ret;
@@ -1860,12 +1860,12 @@ static int __iw_get_freq(struct net_device *dev,
 
 static int iw_get_freq(struct net_device *dev,
                        struct iw_request_info *info,
-                       struct iw_freq *fwrq, char *extra)
+                       union iwreq_data *wrqu, char *extra)
 {
     int ret;
 
     vos_ssr_protect(__func__);
-    ret = __iw_get_freq(dev, info, fwrq, extra);
+    ret = __iw_get_freq(dev, info, &wrqu->freq, extra);
     vos_ssr_unprotect(__func__);
 
     return ret;
@@ -2587,12 +2587,12 @@ static int __iw_get_encode(struct net_device *dev,
 
 static int iw_get_encode(struct net_device *dev,
                          struct iw_request_info *info,
-                         struct iw_point *dwrq, char *extra)
+                         union iwreq_data *wrqu, char *extra)
 {
     int ret;
 
     vos_ssr_protect(__func__);
-    ret = __iw_get_encode(dev, info, dwrq, extra);
+    ret = __iw_get_encode(dev, info, &wrqu->encoding, extra);
     vos_ssr_unprotect(__func__);
 
     return ret;
@@ -3921,13 +3921,11 @@ VOS_STATUS wlan_hdd_enter_lowpower(hdd_context_t *pHddCtx)
 }
 
 
-void* wlan_hdd_change_country_code_callback(void *pAdapter)
+void wlan_hdd_change_country_code_callback(void *pAdapter)
 {
-
     hdd_adapter_t *call_back_pAdapter = pAdapter;
-    complete(&call_back_pAdapter->change_country_code);
 
-    return NULL;
+    complete(&call_back_pAdapter->change_country_code);
 }
 
 static int __iw_set_priv(struct net_device *dev,
@@ -4699,12 +4697,12 @@ static int __iw_get_encodeext(struct net_device *dev,
 
 static int iw_get_encodeext(struct net_device *dev,
                struct iw_request_info *info,
-               struct iw_point *dwrq,
+               union iwreq_data *wrqu,
                char *extra)
 {
     int ret;
     vos_ssr_protect(__func__);
-    ret = __iw_get_encodeext(dev, info, dwrq, extra);
+    ret = __iw_get_encodeext(dev, info, &wrqu->encoding, extra);
     vos_ssr_unprotect(__func__);
 
     return ret;
@@ -10427,11 +10425,11 @@ int iw_set_tdlsoffchannelmode(hdd_adapter_t *pAdapter, int offchanmode)
 static const iw_handler      we_handler[] =
 {
    (iw_handler) iw_set_commit,      /* SIOCSIWCOMMIT */
-   (iw_handler) iw_get_name,      /* SIOCGIWNAME */
+   iw_get_name,      /* SIOCGIWNAME */
    (iw_handler) NULL,            /* SIOCSIWNWID */
    (iw_handler) NULL,            /* SIOCGIWNWID */
    (iw_handler) iw_set_freq,      /* SIOCSIWFREQ */
-   (iw_handler) iw_get_freq,      /* SIOCGIWFREQ */
+   iw_get_freq,      /* SIOCGIWFREQ */
    (iw_handler) NULL,             /* SIOCSIWMODE */
    (iw_handler) NULL,             /* SIOCGIWMODE */
    (iw_handler) NULL,              /* SIOCSIWSENS */
@@ -10453,7 +10451,7 @@ static const iw_handler      we_handler[] =
    (iw_handler) iw_set_scan,      /* SIOCSIWSCAN */
    (iw_handler) iw_get_scan,      /* SIOCGIWSCAN */
    (iw_handler) iw_set_essid,      /* SIOCSIWESSID */
-   (iw_handler) iw_get_essid,      /* SIOCGIWESSID */
+   iw_get_essid,      /* SIOCGIWESSID */
    (iw_handler) iw_set_nick,      /* SIOCSIWNICKN */
    (iw_handler) iw_get_nick,      /* SIOCGIWNICKN */
    (iw_handler) NULL,             /* -- hole -- */
@@ -10469,7 +10467,7 @@ static const iw_handler      we_handler[] =
    (iw_handler) iw_set_retry,          /* SIOCSIWRETRY */
    (iw_handler) iw_get_retry,          /* SIOCGIWRETRY */
    (iw_handler) iw_set_encode,          /* SIOCSIWENCODE */
-   (iw_handler) iw_get_encode,          /* SIOCGIWENCODE */
+   iw_get_encode,          /* SIOCGIWENCODE */
    (iw_handler) iw_set_power_mode,      /* SIOCSIWPOWER */
    (iw_handler) iw_get_power_mode,      /* SIOCGIWPOWER */
    (iw_handler) NULL,                 /* -- hole -- */
@@ -10479,7 +10477,7 @@ static const iw_handler      we_handler[] =
    (iw_handler) iw_set_auth,      /* SIOCSIWAUTH */
    (iw_handler) iw_get_auth,      /* SIOCGIWAUTH */
    (iw_handler) iw_set_encodeext,   /* SIOCSIWENCODEEXT */
-   (iw_handler) iw_get_encodeext,   /* SIOCGIWENCODEEXT */
+   iw_get_encodeext,   /* SIOCGIWENCODEEXT */
    (iw_handler) NULL,         /* SIOCSIWPMKSA */
 };
 

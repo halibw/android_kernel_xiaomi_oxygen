@@ -12612,11 +12612,11 @@ static int wlan_hdd_cfg80211_change_bss (struct wiphy *wiphy,
 /* FUNCTION: wlan_hdd_change_country_code_cd
 *  to wait for contry code completion
 */
-void* wlan_hdd_change_country_code_cb(void *pAdapter)
+void wlan_hdd_change_country_code_cb(void *pAdapter)
 {
     hdd_adapter_t *call_back_pAdapter = pAdapter;
+
     complete(&call_back_pAdapter->change_country_code);
-    return NULL;
 }
 
 /*
@@ -12880,7 +12880,6 @@ int __wlan_hdd_cfg80211_change_iface( struct wiphy *wiphy,
                          "%s: setting country code from INI ", __func__);
                     init_completion(&pAdapter->change_country_code);
                     status = (int)sme_ChangeCountryCode(pHddCtx->hHal,
-                                     (void *)(tSmeChangeCountryCallback)
                                       wlan_hdd_change_country_code_cb,
                                       pConfig->apCntryCode, pAdapter,
                                       pHddCtx->pvosContext,

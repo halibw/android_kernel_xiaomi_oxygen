@@ -4617,12 +4617,12 @@ static int __iw_get_ap_freq(struct net_device *dev,
 
 static int iw_get_ap_freq(struct net_device *dev,
                           struct iw_request_info *info,
-                          struct iw_freq *fwrq, char *extra)
+                          union iwreq_data *wrqu, char *extra)
 {
    int ret;
 
    vos_ssr_protect(__func__);
-   ret = __iw_get_ap_freq(dev, info, fwrq, extra);
+   ret = __iw_get_ap_freq(dev, info, &wrqu->freq, extra);
    vos_ssr_unprotect(__func__);
 
    return ret;
@@ -5122,7 +5122,7 @@ static const iw_handler      hostapd_handler[] =
    (iw_handler) NULL,           /* SIOCSIWNWID */
    (iw_handler) NULL,           /* SIOCGIWNWID */
    (iw_handler) NULL,           /* SIOCSIWFREQ */
-   (iw_handler) iw_get_ap_freq,    /* SIOCGIWFREQ */
+   iw_get_ap_freq,    /* SIOCGIWFREQ */
    (iw_handler) NULL,           /* SIOCSIWMODE */
    (iw_handler) NULL,           /* SIOCGIWMODE */
    (iw_handler) NULL,           /* SIOCSIWSENS */
