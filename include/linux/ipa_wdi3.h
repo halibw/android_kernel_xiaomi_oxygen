@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * Copyright (c) 2018 - 2019, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2018 - 2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2022 - 2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #ifndef _IPA_WDI3_H_
@@ -34,6 +35,10 @@ enum ipa_wdi_version {
  * @wdi_version: wdi version
  * @notify: uc ready callback
  * @priv: uc ready callback cookie
+ * @wdi_notify: bw notification cb
+ * inst_id: Instance ID
+ * @ast_update: AST update needed or not.
+ * @rx_tlv_format: need to identify rx tlv format hsp(1)/pine(0).
  */
 struct ipa_wdi_init_in_params {
 	enum ipa_wdi_version wdi_version;
@@ -42,6 +47,8 @@ struct ipa_wdi_init_in_params {
 #ifdef IPA_WAN_MSG_IPv6_ADDR_GW_LEN
 	ipa_wdi_meter_notifier_cb wdi_notify;
 #endif
+	bool is_hsp;
+	u8 rx_tlv_format;
 };
 
 /**
