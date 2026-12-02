@@ -1346,17 +1346,15 @@ static int qcom_smd_parse_edge(struct device *dev,
 	key = "qcom,remote-pid";
 	of_property_read_u32(node, key, &edge->remote_pid);
 
-	edge->mbox_client.dev = dev;
-	edge->mbox_client.knows_txdone = true;
-	edge->mbox_chan = mbox_request_channel(&edge->mbox_client, 0);
-	if (IS_ERR(edge->mbox_chan)) {
-		if (PTR_ERR(edge->mbox_chan) != -ENODEV) {
+	if (of_find_property(node, "mboxes", NULL)) {
+		edge->mbox_client.dev = dev;
+		edge->mbox_client.knows_txdone = true;
+		edge->mbox_chan = mbox_request_channel(&edge->mbox_client, 0);
+		if (IS_ERR(edge->mbox_chan)) {
 			ret = PTR_ERR(edge->mbox_chan);
 			goto put_node;
 		}
-
-		edge->mbox_chan = NULL;
-
+	} else {
 		syscon_np = of_parse_phandle(node, "qcom,ipc", 0);
 		if (!syscon_np) {
 			dev_err(dev, "no qcom,ipc node\n");
