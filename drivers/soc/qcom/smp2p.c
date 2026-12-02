@@ -616,15 +616,13 @@ static int qcom_smp2p_probe(struct platform_device *pdev)
 		return smp2p->irq;
 	}
 
-	smp2p->mbox_client.dev = &pdev->dev;
-	smp2p->mbox_client.knows_txdone = true;
-	smp2p->mbox_chan = mbox_request_channel(&smp2p->mbox_client, 0);
-	if (IS_ERR(smp2p->mbox_chan)) {
-		if (PTR_ERR(smp2p->mbox_chan) != -ENODEV)
+	if (of_find_property(pdev->dev.of_node, "mboxes", NULL)) {
+		smp2p->mbox_client.dev = &pdev->dev;
+		smp2p->mbox_client.knows_txdone = true;
+		smp2p->mbox_chan = mbox_request_channel(&smp2p->mbox_client, 0);
+		if (IS_ERR(smp2p->mbox_chan))
 			return PTR_ERR(smp2p->mbox_chan);
-
-		smp2p->mbox_chan = NULL;
-
+	} else {
 		ret = smp2p_parse_ipc(smp2p);
 		if (ret)
 			return ret;
