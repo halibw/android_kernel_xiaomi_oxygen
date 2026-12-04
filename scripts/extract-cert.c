@@ -23,6 +23,11 @@
 #include <openssl/err.h>
 #include <openssl/engine.h>
 
+#if !defined(OPENSSL_NO_ENGINE) && \
+    !defined(OPENSSL_NO_DEPRECATED_3_0)
+#define USE_PKCS11_ENGINE
+#endif
+
 /*
  * OpenSSL 3.0 deprecates the OpenSSL's ENGINE API.
  *
@@ -118,6 +123,7 @@ int main(int argc, char **argv)
 		ERR(!f, "%s", cert_dst);
 		fclose(f);
 		exit(0);
+#ifdef USE_PKCS11_ENGINE
 	} else if (!strncmp(cert_src, "pkcs11:", 7)) {
 		ENGINE *e;
 		struct {
@@ -141,6 +147,7 @@ int main(int argc, char **argv)
 		ENGINE_ctrl_cmd(e, "LOAD_CERT_CTRL", 0, &parms, NULL, 1);
 		ERR(!parms.cert, "Get X.509 from PKCS#11");
 		write_cert(parms.cert);
+#endif
 	} else {
 		BIO *b;
 		X509 *x509;
