@@ -763,11 +763,17 @@ tANI_BOOLEAN csrSearchChannelListForTxPower(tHalHandle hHal, tSirBssDescription 
 tANI_BOOLEAN csrRatesIsDot11Rate11bSupportedRate( tANI_U8 dot11Rate );
 tANI_BOOLEAN csrRatesIsDot11Rate11aSupportedRate( tANI_U8 dot11Rate );
 tAniEdType csrTranslateEncryptTypeToEdType( eCsrEncryptionType EncryptType ); 
-//pIes shall contain IEs from pSirBssDesc. It shall be returned from function csrGetParsedBssDescriptionIEs 
+#ifdef WLAN_FEATURE_11W
+bool csr_use_mfp(const tCsrRoamProfile *profile, const tDot11fBeaconIEs *ies);
+bool csr_optional_mfp_matches(tCsrRoamProfile *profile,
+                             const tDot11fBeaconIEs *ies);
+#endif
+
+/* pIes contains IEs parsed from pSirBssDesc. */
 tANI_BOOLEAN csrIsSecurityMatch( tHalHandle hHal, tCsrAuthList *authType,
                                  tCsrEncryptionList *pUCEncryptionType,
                                  tCsrEncryptionList *pMCEncryptionType,
-                                 tANI_BOOLEAN *pMFPEnabled,
+                                 enum csr_mfp_mode *mfp_mode,
                                  tANI_U8 *pMFPRequired,
                                  tANI_U8 *pMFPCapable,
                                  tSirBssDescription *pSirBssDesc, tDot11fBeaconIEs *pIes, 

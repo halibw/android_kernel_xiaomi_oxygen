@@ -4010,95 +4010,63 @@ tANI_BOOLEAN csrGetRSNInformation( tHalHandle hHal, tCsrAuthList *pAuthType, eCs
 }
 
 #ifdef WLAN_FEATURE_11W
-/* ---------------------------------------------------------------------------
-    \fn csrIsPMFCapabilitiesInRSNMatch
-
-    \brief this function is to match our current capabilities with the AP
-           to which we are expecting make the connection.
-
-    \param hHal               - HAL Pointer
-           pFilterMFPEnabled  - given by supplicant to us to specify what kind
-                                of connection supplicant is expecting to make
-                                if it is enabled then make PMF connection.
-                                if it is disabled then make normal connection.
-           pFilterMFPRequired - given by supplicant based on our configuration
-                                if it is 1 then we will require mandatory
-                                PMF connection and if it is 0 then we PMF
-                                connection is optional.
-           pFilterMFPCapable  - given by supplicant based on our configuration
-                                if it 1 then we are PMF capable and if it 0
-                                then we are not PMF capable.
-           pRSNIe             - RSNIe from Beacon/probe response of
-                                neighbor AP against which we will compare
-                                our capabilities.
-
-    \return tANI_BOOLEAN      - if our PMF capabilities matches with AP then we
-                                will return true to indicate that we are good
-                                to make connection with it. Else we will return
-                                false.
-  -------------------------------------------------------------------------------*/
-static tANI_BOOLEAN
-csrIsPMFCapabilitiesInRSNMatch( tHalHandle hHal,
-                                tANI_BOOLEAN *pFilterMFPEnabled,
-                                tANI_U8 *pFilterMFPRequired,
-                                tANI_U8 *pFilterMFPCapable,
-                                tDot11fIERSN *pRSNIe)
+bool csr_use_mfp(const tCsrRoamProfile *profile, const tDot11fBeaconIEs *ies)
 {
-    tANI_U8 apProfileMFPCapable  = 0;
-    tANI_U8 apProfileMFPRequired = 0;
-    if (pRSNIe && pFilterMFPEnabled && pFilterMFPCapable && pFilterMFPRequired)
-    {
-       /* Extracting MFPCapable bit from RSN Ie */
-       apProfileMFPCapable  = (pRSNIe->RSN_Cap[0] >> 7) & 0x1;
-       apProfileMFPRequired = (pRSNIe->RSN_Cap[0] >> 6) & 0x1;
-       if (*pFilterMFPEnabled && *pFilterMFPCapable && *pFilterMFPRequired
-           && (apProfileMFPCapable == 0))
-       {
-           VOS_TRACE(VOS_MODULE_ID_SME, VOS_TRACE_LEVEL_INFO,
-                     "AP is not capable to make PMF connection");
-           return VOS_FALSE;
-       }
-       else if (*pFilterMFPEnabled && *pFilterMFPCapable &&
-                !(*pFilterMFPRequired) && (apProfileMFPCapable == 0))
-       {
-           /*
-            * This is tricky, because supplicant asked us to make mandatory
-            * PMF connection eventhough PMF connection is optional here.
-            * so if AP is not capable of PMF then drop it. Don't try to
-            * connect with it.
-            */
-           VOS_TRACE(VOS_MODULE_ID_SME, VOS_TRACE_LEVEL_INFO,
-           "we need PMF connection & AP isn't capable to make PMF connection");
-           return VOS_FALSE;
-       }
-       else if (!(*pFilterMFPCapable) &&
-                apProfileMFPCapable && apProfileMFPRequired)
-       {
-           /*
-            * In this case, AP with whom we trying to connect requires
-            * mandatory PMF connections and we are not capable so this AP
-            * is not good choice to connect
-            */
-           VOS_TRACE(VOS_MODULE_ID_SME, VOS_TRACE_LEVEL_INFO,
-           "AP needs PMF connection and we are not capable of pmf connection");
-           return VOS_FALSE;
-       }
-       else if (!(*pFilterMFPEnabled) && *pFilterMFPCapable &&
-                (apProfileMFPCapable == 1))
-       {
-           VOS_TRACE(VOS_MODULE_ID_SME, VOS_TRACE_LEVEL_INFO,
-           "we don't need PMF connection eventhough both parties are capable");
-           return VOS_FALSE;
-       }
-    }
-    return VOS_TRUE;
+    if (profile->mfp_mode == CSR_MFP_REQUIRED)
+        return true;
+
+    return profile->mfp_mode == CSR_MFP_OPTIONAL && profile->MFPCapable &&
+           ies && ies->RSN.present && (ies->RSN.RSN_Cap[0] & BIT(7));
+}
+
+static tANI_BOOLEAN
+csrIsPMFCapabilitiesInRSNMatch(const enum csr_mfp_mode *mode,
+                              const tANI_U8 *required, const tANI_U8 *capable,
+                              const tDot11fIERSN *rsn)
+{
+    if (!rsn || !mode || !capable || !required)
+        return true;
+
+    if (*mode == CSR_MFP_DISABLED)
+        return !*required && !(rsn->RSN_Cap[0] & BIT(6)) &&
+               !(*capable && (rsn->RSN_Cap[0] & BIT(7)));
+
+    /*
+     * Prima installs BIP-CMAC-128 management keys. An absent suite
+     * denotes the RSN default, also BIP-CMAC-128.
+     */
+    if (*capable && (rsn->RSN_Cap[0] & BIT(7)) &&
+        rsn->gp_mgmt_cipher_suite_present &&
+        memcmp(rsn->gp_mgmt_cipher_suite, csrRSNOui[7], CSR_WPA_OUI_SIZE))
+        return false;
+
+    if (*mode == CSR_MFP_REQUIRED || *required)
+        return *capable && (rsn->RSN_Cap[0] & BIT(7));
+
+    if (rsn->RSN_Cap[0] & BIT(6))
+        return *mode == CSR_MFP_OPTIONAL && *capable;
+
+    return true;
+}
+
+bool csr_optional_mfp_matches(tCsrRoamProfile *profile,
+                              const tDot11fBeaconIEs *ies)
+{
+    if (profile->mfp_mode != CSR_MFP_OPTIONAL ||
+        !csrIsProfileRSN(profile))
+        return true;
+
+    return ies && ies->RSN.present &&
+           csrIsPMFCapabilitiesInRSNMatch(&profile->mfp_mode,
+                                         &profile->MFPRequired,
+                                         &profile->MFPCapable, &ies->RSN);
 }
 #endif
 
 tANI_BOOLEAN csrIsRSNMatch( tHalHandle hHal, tCsrAuthList *pAuthType,
                             eCsrEncryptionType enType,
                             tCsrEncryptionList *pEnMcType,
-                            tANI_BOOLEAN *pMFPEnabled, tANI_U8 *pMFPRequired,
+                            enum csr_mfp_mode *mfp_mode, tANI_U8 *pMFPRequired,
                             tANI_U8 *pMFPCapable,
                             tDot11fBeaconIEs *pIes,
                             eCsrAuthType *pNegotiatedAuthType,
@@ -4113,7 +4081,7 @@ tANI_BOOLEAN csrIsRSNMatch( tHalHandle hHal, tCsrAuthList *pAuthType,
     /* If all the filter matches then finally checks for PMF capabilities */
     if (fRSNMatch)
     {
-        fRSNMatch = csrIsPMFCapabilitiesInRSNMatch( hHal, pMFPEnabled,
+        fRSNMatch = csrIsPMFCapabilitiesInRSNMatch(mfp_mode,
                                                     pMFPRequired, pMFPCapable,
                                                     &pIes->RSN);
     }
@@ -4211,10 +4179,12 @@ tANI_U8 csrConstructRSNIe( tHalHandle hHal, tANI_U32 sessionId, tCsrRoamProfile 
     uint32_t ret;
 #ifdef WLAN_FEATURE_11W
     tANI_U8 *pGroupMgmtCipherSuite;
+    bool use_mfp;
 #endif
     tDot11fBeaconIEs *pIesLocal = pIes;
     eCsrAuthType negAuthType = eCSR_AUTH_TYPE_UNKNOWN;
     tDot11fIERSN rsn_ie = {0};
+    tDot11fIERSN ap_rsn;
 
     smsLog(pMac, LOGW, "%s called...", __func__);
 
@@ -4229,23 +4199,26 @@ tANI_U8 csrConstructRSNIe( tHalHandle hHal, tANI_U32 sessionId, tCsrRoamProfile 
             break;
         }
 
-         /* Use intersection of the RSN cap sent by user space and
-          * the AP, so that only common capability are enabled.
-          */
-         if (pProfile->pRSNReqIE && pProfile->nRSNReqIELength) {
-             ret = dot11fUnpackIeRSN(pMac, pProfile->pRSNReqIE + 2,
-                                     pProfile->nRSNReqIELength -2, &rsn_ie);
-             if (DOT11F_SUCCEEDED(ret)) {
-                 pIesLocal->RSN.RSN_Cap[0] = pIesLocal->RSN.RSN_Cap[0] &
-                                             rsn_ie.RSN_Cap[0];
-                 pIesLocal->RSN.RSN_Cap[1] = pIesLocal->RSN.RSN_Cap[1] &
-                                             rsn_ie.RSN_Cap[1];
-             }
-         }
+        ap_rsn = pIesLocal->RSN;
+#ifdef WLAN_FEATURE_11W
+        use_mfp = csr_use_mfp(pProfile, pIesLocal);
+#endif
+        /*
+         * Intersect the AP and station RSN capabilities without changing
+         * the cached AP IEs used for PMF selection.
+         */
+        if (pProfile->pRSNReqIE && pProfile->nRSNReqIELength) {
+            ret = dot11fUnpackIeRSN(pMac, pProfile->pRSNReqIE + 2,
+                                    pProfile->nRSNReqIELength - 2, &rsn_ie);
+            if (DOT11F_SUCCEEDED(ret)) {
+                ap_rsn.RSN_Cap[0] &= rsn_ie.RSN_Cap[0];
+                ap_rsn.RSN_Cap[1] &= rsn_ie.RSN_Cap[1];
+            }
+        }
 
         /* See if the cyphers in the Bss description match with the settings in the profile */
         fRSNMatch = csrGetRSNInformation( hHal, &pProfile->AuthType, pProfile->negotiatedUCEncryptionType, 
-                                            &pProfile->mcEncryptionType, &pIesLocal->RSN,
+                                            &pProfile->mcEncryptionType, &ap_rsn,
                                             UnicastCypher, MulticastCypher, AuthSuite, &RSNCapabilities, &negAuthType, NULL );
         if ( !fRSNMatch ) break;
 
@@ -4272,7 +4245,7 @@ tANI_U8 csrConstructRSNIe( tHalHandle hHal, tANI_U32 sessionId, tCsrRoamProfile 
          */
 #ifdef WLAN_FEATURE_11W
         RSNCapabilities.MFPRequired = pProfile->MFPRequired;
-        RSNCapabilities.MFPCapable = pProfile->MFPCapable;
+        RSNCapabilities.MFPCapable = use_mfp;
 #endif
         *(tANI_U16 *)( &pAuthSuite->AuthOui[ 1 ] ) = *((tANI_U16 *)(&RSNCapabilities));
 
@@ -4297,7 +4270,7 @@ tANI_U8 csrConstructRSNIe( tHalHandle hHal, tANI_U32 sessionId, tCsrRoamProfile 
         }
 
 #ifdef WLAN_FEATURE_11W
-        if ( pProfile->MFPEnabled )
+        if (use_mfp)
         {
             pGroupMgmtCipherSuite = (tANI_U8 *) pPMK + sizeof ( tANI_U16 ) +
                 ( pPMK->cPMKIDs * CSR_RSN_PMKID_SIZE );
@@ -4319,7 +4292,7 @@ tANI_U8 csrConstructRSNIe( tHalHandle hHal, tANI_U32 sessionId, tCsrRoamProfile 
                                         (pPMK->cPMKIDs * CSR_RSN_PMKID_SIZE));
         }
 #ifdef WLAN_FEATURE_11W
-        if ( pProfile->MFPEnabled )
+        if (use_mfp)
         {
             if ( 0 == pPMK->cPMKIDs )
                 pRSNIe->IeHeader.Length += sizeof( tANI_U16 );
@@ -5268,7 +5241,7 @@ tANI_BOOLEAN csrValidateWep( tpAniSirGlobal pMac, eCsrEncryptionType ucEncryptio
 tANI_BOOLEAN csrIsSecurityMatch( tHalHandle hHal, tCsrAuthList *authType,
                                  tCsrEncryptionList *pUCEncryptionType,
                                  tCsrEncryptionList *pMCEncryptionType,
-                                 tANI_BOOLEAN *pMFPEnabled,
+                                 enum csr_mfp_mode *mfp_mode,
                                  tANI_U8 *pMFPRequired, tANI_U8 *pMFPCapable,
                                  tSirBssDescription *pSirBssDesc,
                                  tDot11fBeaconIEs *pIes,
@@ -5358,7 +5331,7 @@ tANI_BOOLEAN csrIsSecurityMatch( tHalHandle hHal, tCsrAuthList *authType,
                     {
                         // First check if there is a RSN match
                         fMatch = csrIsRSNMatch( pMac, authType, ucCipher,
-                                                pMCEncryptionType, pMFPEnabled,
+                                                pMCEncryptionType, mfp_mode,
                                                 pMFPRequired, pMFPCapable,
                                                 pIes, &negAuthType, &mcCipher );
                         if( !fMatch )
@@ -5400,7 +5373,7 @@ tANI_BOOLEAN csrIsSecurityMatch( tHalHandle hHal, tCsrAuthList *authType,
                     //Check AES first
                     ucCipher = eCSR_ENCRYPT_TYPE_AES;
                     fMatchAny = csrIsRSNMatch( hHal, authType, ucCipher,
-                                               pMCEncryptionType, pMFPEnabled,
+                                               pMCEncryptionType, mfp_mode,
                                                pMFPRequired, pMFPCapable, pIes,
                                                &negAuthType, &mcCipher );
                     if(!fMatchAny)
@@ -5409,7 +5382,7 @@ tANI_BOOLEAN csrIsSecurityMatch( tHalHandle hHal, tCsrAuthList *authType,
                         ucCipher = eCSR_ENCRYPT_TYPE_TKIP;
                         fMatchAny = csrIsRSNMatch( hHal, authType, ucCipher,
                                                    pMCEncryptionType,
-                                                   pMFPEnabled, pMFPRequired,
+                                                   mfp_mode, pMFPRequired,
                                                    pMFPCapable, pIes,
                                                    &negAuthType, &mcCipher );
                     }
@@ -5976,7 +5949,7 @@ static inline bool csr_match_security(tpAniSirGlobal pMac,
                 return csrIsSecurityMatch(pMac, &filter->authType,
                                              &filter->EncryptionType,
                                              &filter->mcEncryptionType,
-                                             &filter->MFPEnabled,
+                                             &filter->mfp_mode,
                                              &filter->MFPRequired,
                                              &filter->MFPCapable,
                                              bss_desc, ies_ptr, neg_auth,

@@ -6744,7 +6744,7 @@ eHalStatus csrRoamCopyProfile(tpAniSirGlobal pMac, tCsrRoamProfile *pDstProfile,
         pDstProfile->negotiatedMCEncryptionType = pSrcProfile->negotiatedMCEncryptionType;
         pDstProfile->negotiatedAuthType = pSrcProfile->negotiatedAuthType;
 #ifdef WLAN_FEATURE_11W
-        pDstProfile->MFPEnabled = pSrcProfile->MFPEnabled;
+        pDstProfile->mfp_mode = pSrcProfile->mfp_mode;
         pDstProfile->MFPRequired = pSrcProfile->MFPRequired;
         pDstProfile->MFPCapable = pSrcProfile->MFPCapable;
 #endif
@@ -6894,7 +6894,7 @@ eHalStatus csrRoamCopyConnectedProfile(tpAniSirGlobal pMac, tANI_U32 sessionId, 
         vos_mem_copy(&pDstProfile->Keys, &pSrcProfile->Keys,
                      sizeof(pDstProfile->Keys));
 #ifdef WLAN_FEATURE_11W
-        pDstProfile->MFPEnabled = pSrcProfile->MFPEnabled;
+        pDstProfile->mfp_mode = pSrcProfile->mfp_mode;
         pDstProfile->MFPRequired = pSrcProfile->MFPRequired;
         pDstProfile->MFPCapable = pSrcProfile->MFPCapable;
 #endif
@@ -7882,7 +7882,7 @@ eHalStatus csrRoamSaveConnectedInfomation(tpAniSirGlobal pMac, tANI_U32 sessionI
     }
 
 #ifdef WLAN_FEATURE_11W
-    pConnectProfile->MFPEnabled = pProfile->MFPEnabled;
+    pConnectProfile->mfp_mode = pProfile->mfp_mode;
     pConnectProfile->MFPRequired = pProfile->MFPRequired;
     pConnectProfile->MFPCapable = pProfile->MFPCapable;
 #endif
@@ -9872,7 +9872,7 @@ eHalStatus csrRoamPrepareFilterFromProfile(tpAniSirGlobal pMac, tCsrRoamProfile 
 
 #ifdef WLAN_FEATURE_11W
         // Management Frame Protection
-        pScanFilter->MFPEnabled = pProfile->MFPEnabled;
+        pScanFilter->mfp_mode = pProfile->mfp_mode;
         pScanFilter->MFPRequired = pProfile->MFPRequired;
         pScanFilter->MFPCapable = pProfile->MFPCapable;
 #endif
@@ -13853,6 +13853,12 @@ eHalStatus csrSendJoinReqMsg( tpAniSirGlobal pMac, tANI_U32 sessionId, tSirBssDe
         return eHAL_STATUS_FAILURE;
     }
 
+#ifdef WLAN_FEATURE_11W
+    /* Some roam paths skip PMF checks during candidate selection. */
+    if (!csr_optional_mfp_matches(pProfile, pIes))
+        return eHAL_STATUS_FAILURE;
+#endif
+
     do {
         pSession->joinFailStatusCode.statusCode = eSIR_SME_SUCCESS;
         pSession->joinFailStatusCode.reasonCode = 0;
@@ -14222,7 +14228,7 @@ eHalStatus csrSendJoinReqMsg( tpAniSirGlobal pMac, tANI_U32 sessionId, tSirBssDe
         pBuf += sizeof(tANI_U32);
 #ifdef WLAN_FEATURE_11W
         //MgmtEncryption
-        if (pProfile->MFPEnabled)
+        if (csr_use_mfp(pProfile, pIes))
         {
             dwTmp = pal_cpu_to_be32(eSIR_ED_AES_128_CMAC);
         }
@@ -14556,6 +14562,14 @@ eHalStatus csr_fill_reassoc_req(tpAniSirGlobal mac, tANI_U32 session_id,
        smsLog(mac, LOGE, FL("Profile copy failed"));
        return eHAL_STATUS_FAILURE;
     }
+
+#ifdef WLAN_FEATURE_11W
+    if (!csr_optional_mfp_matches(profile, ies)) {
+        csrReleaseProfile(mac, profile);
+        vos_mem_free(profile);
+        return eHAL_STATUS_FAILURE;
+    }
+#endif
 
     do {
         /*
@@ -14950,7 +14964,7 @@ eHalStatus csr_fill_reassoc_req(tpAniSirGlobal mac, tANI_U32 session_id,
         buf += sizeof(tANI_U32);
 #ifdef WLAN_FEATURE_11W
         /* MgmtEncryption */
-        if (profile->MFPEnabled)
+        if (csr_use_mfp(profile, ies))
         {
             dw_tmp = pal_cpu_to_be32(eSIR_ED_AES_128_CMAC);
         }

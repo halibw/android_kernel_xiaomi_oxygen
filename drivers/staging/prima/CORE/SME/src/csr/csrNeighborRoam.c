@@ -1455,7 +1455,7 @@ eHalStatus csrNeighborRoamPrepareScanProfileFilter(tpAniSirGlobal pMac, tCsrScan
 #endif
 
 #ifdef WLAN_FEATURE_11W
-    pScanFilter->MFPEnabled = pCurProfile->MFPEnabled;
+    pScanFilter->mfp_mode = pCurProfile->mfp_mode;
     pScanFilter->MFPRequired = pCurProfile->MFPRequired;
     pScanFilter->MFPCapable = pCurProfile->MFPCapable;
 #endif

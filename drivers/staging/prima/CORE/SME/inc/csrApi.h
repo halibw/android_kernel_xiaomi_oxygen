@@ -40,6 +40,13 @@
 #include "sirApi.h"
 #include "sirMacProtDef.h"
 #include "csrLinkList.h"
+
+enum csr_mfp_mode {
+    CSR_MFP_DISABLED,
+    CSR_MFP_REQUIRED,
+    CSR_MFP_OPTIONAL,
+};
+
 typedef enum
 {
     eCSR_AUTH_TYPE_NONE,    //never used
@@ -402,7 +409,7 @@ typedef struct tagCsrScanResultFilter
     tANI_BOOLEAN p2pResult;
 #ifdef WLAN_FEATURE_11W
     // Management Frame Protection
-    tANI_BOOLEAN MFPEnabled;
+    enum csr_mfp_mode mfp_mode;
     tANI_U8 MFPRequired;
     tANI_U8 MFPCapable;
 #endif
@@ -917,7 +924,7 @@ typedef struct tagCsrRoamProfile
 
 #ifdef WLAN_FEATURE_11W
     // Management Frame Protection
-    tANI_BOOLEAN MFPEnabled;
+    enum csr_mfp_mode mfp_mode;
     tANI_U8 MFPRequired;
     tANI_U8 MFPCapable;
 #endif
@@ -1021,7 +1028,7 @@ typedef struct tagCsrRoamConnectedProfile
 
 #ifdef WLAN_FEATURE_11W
     /* Management Frame Protection */
-    tANI_BOOLEAN MFPEnabled;
+    enum csr_mfp_mode mfp_mode;
     tANI_U8 MFPRequired;
     tANI_U8 MFPCapable;
 #endif

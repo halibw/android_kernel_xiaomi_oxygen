@@ -4834,7 +4834,7 @@ static void hdd_set_def_rsne_override(
                 tCsrRoamProfile *roam_profile, eCsrAuthType *auth_type)
 {
        hddLog( LOG1, FL("Set def values in roam profile"));
-       roam_profile->MFPCapable = roam_profile->MFPEnabled;
+       roam_profile->MFPCapable = roam_profile->mfp_mode != CSR_MFP_DISABLED;
        roam_profile->EncryptionType.numEntries = 2;
        roam_profile->mcEncryptionType.numEntries = 2;
        /* Use the cipher type in the RSN IE */
@@ -4933,16 +4933,15 @@ int hdd_SetGENIEToCsr( hdd_adapter_t *pAdapter, eCsrAuthType *RSNAuthType)
 
             pWextState->roamProfile.force_rsne_override = true;
             hddLog(LOG1,
-                   FL("MFPEnabled %d"), pWextState->roamProfile.MFPEnabled);
+                   FL("mfp_mode %d"), pWextState->roamProfile.mfp_mode);
             /*
-             * Reset MFPEnabled if testmode RSNE passed doesnt have MFPR
-             * or MFPC bit set
+             * Disable PMF when the test RSNE has neither MFPR nor MFPC set.
              */
-            if (pWextState->roamProfile.MFPEnabled &&
+            if (pWextState->roamProfile.mfp_mode &&
                 !(pWextState->roamProfile.MFPRequired ||
                   pWextState->roamProfile.MFPCapable)) {
-                    hddLog( LOG1,FL("Reset MFPEnabled"));
-                    pWextState->roamProfile.MFPEnabled = 0;
+                    hddLog( LOG1,FL("Reset mfp_mode"));
+                    pWextState->roamProfile.mfp_mode = CSR_MFP_DISABLED;
             }
 
             /* If parsing failed set the def value for the roam profile */

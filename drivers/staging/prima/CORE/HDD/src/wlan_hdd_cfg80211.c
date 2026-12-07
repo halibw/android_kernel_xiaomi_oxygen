@@ -9458,6 +9458,9 @@ int wlan_hdd_cfg80211_init(struct device *dev,
 #endif
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,4,0))
+#ifdef WLAN_FEATURE_11W
+    wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_MFP_OPTIONAL);
+#endif
     wiphy->flags |= WIPHY_FLAG_HAVE_AP_SME
                  |  WIPHY_FLAG_AP_PROBE_RESP_OFFLOAD
                  |  WIPHY_FLAG_HAS_REMAIN_ON_CHANNEL
@@ -17539,7 +17542,16 @@ int wlan_hdd_cfg80211_set_privacy(hdd_adapter_t *pAdapter,
     }
 
 #ifdef WLAN_FEATURE_11W
-    pWextState->roamProfile.MFPEnabled = (req->mfp == NL80211_MFP_REQUIRED);
+    switch (req->mfp) {
+    case NL80211_MFP_OPTIONAL:
+        pWextState->roamProfile.mfp_mode = CSR_MFP_OPTIONAL;
+        break;
+    case NL80211_MFP_REQUIRED:
+        pWextState->roamProfile.mfp_mode = CSR_MFP_REQUIRED;
+        break;
+    default:
+        pWextState->roamProfile.mfp_mode = CSR_MFP_DISABLED;
+    }
 #endif
 
     /*parse WPA/RSN IE, and set the correspoing fileds in Roam profile*/

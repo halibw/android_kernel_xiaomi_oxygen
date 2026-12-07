@@ -1438,7 +1438,7 @@ void hdd_clearRoamProfileIe( hdd_adapter_t *pAdapter)
 
    vos_mem_zero((pWextState->roamProfile.bssid_hint), WNI_CFG_BSSID_LEN);
 #ifdef WLAN_FEATURE_11W
-   pWextState->roamProfile.MFPEnabled = eANI_BOOLEAN_FALSE;
+   pWextState->roamProfile.mfp_mode = CSR_MFP_DISABLED;
    pWextState->roamProfile.MFPRequired = 0;
    pWextState->roamProfile.MFPCapable = 0;
 #endif
@@ -7252,16 +7252,17 @@ static int __iw_get_char_setnone(struct net_device *dev,
 #ifdef WLAN_FEATURE_11W
        case WE_GET_11W_INFO:
        {
-           hddLog(LOGE, "WE_GET_11W_ENABLED = %d",  pWextState->roamProfile.MFPEnabled );
+           hddLog(LOGE, "WE_GET_11W_ENABLED = %d",  pWextState->roamProfile.mfp_mode );
 
            snprintf(extra, WE_MAX_STR_LEN,
-                    "\n BSSID %02X:%02X:%02X:%02X:%02X:%02X, Is PMF Assoc? %d"
+                    "\n BSSID %02X:%02X:%02X:%02X:%02X:%02X"
+                    "\n PMF mode (0=disabled, 1=required, 2=optional): %d"
                     "\n Number of Unprotected Disassocs %d"
                     "\n Number of Unprotected Deauths %d",
                     (*pWextState->roamProfile.BSSIDs.bssid)[0], (*pWextState->roamProfile.BSSIDs.bssid)[1],
                     (*pWextState->roamProfile.BSSIDs.bssid)[2], (*pWextState->roamProfile.BSSIDs.bssid)[3],
                     (*pWextState->roamProfile.BSSIDs.bssid)[4], (*pWextState->roamProfile.BSSIDs.bssid)[5],
-                    pWextState->roamProfile.MFPEnabled, pAdapter->hdd_stats.hddPmfStats.numUnprotDisassocRx,
+                    pWextState->roamProfile.mfp_mode, pAdapter->hdd_stats.hddPmfStats.numUnprotDisassocRx,
                     pAdapter->hdd_stats.hddPmfStats.numUnprotDeauthRx);
 
            wrqu->data.length = strlen(extra)+1;
