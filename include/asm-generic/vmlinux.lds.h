@@ -539,7 +539,7 @@
 		*(TEXT_MAIN .text.fixup)				\
 		*(.text.unlikely .text.unlikely.*)			\
 		*(.text.unknown .text.unknown.*)			\
-		*(TEXT_CFI_MAIN)					\
+		*(TEXT_CFI_MAIN .text..L.cfi.jumptable .text..L.cfi.jumptable.*) \
 		NOINSTR_TEXT						\
 		*(.text..refcount)					\
 		*(.text..ftrace)					\
