@@ -2393,6 +2393,89 @@ COMPAT_SYSCALL_DEFINE6(epoll_pwait, int, epfd,
 }
 #endif
 
+/*
+ * BACKPORT: epoll_pwait2(2) from Linux 5.11.
+ *
+ * Android 16 (libgui BLASTBufferQueue) waits for buffer releases with
+ * epoll_pwait2(). Without it every wait fails with -ENOSYS and floods the
+ * log with "epoll_wait error while waiting for buffer release. errno=38".
+ * The timeout is rounded up to milliseconds and the existing epoll_pwait()
+ * path is reused.
+ */
+static int ep_timeout_to_ms(const struct __kernel_timespec __user *timeout,
+			    int *ms)
+{
+	struct timespec64 ts;
+	u64 msec;
+
+	if (!timeout) {
+		*ms = -1;
+		return 0;
+	}
+
+	if (get_timespec64(&ts, timeout))
+		return -EFAULT;
+
+	if (!timespec64_valid(&ts))
+		return -EINVAL;
+
+	if (ts.tv_sec > INT_MAX / MSEC_PER_SEC) {
+		*ms = INT_MAX;
+		return 0;
+	}
+
+	msec = (u64)ts.tv_sec * MSEC_PER_SEC +
+	       DIV_ROUND_UP((u64)ts.tv_nsec, NSEC_PER_MSEC);
+	*ms = msec > INT_MAX ? INT_MAX : (int)msec;
+	return 0;
+}
+
+SYSCALL_DEFINE6(epoll_pwait2, int, epfd, struct epoll_event __user *, events,
+		int, maxevents, const struct __kernel_timespec __user *, timeout,
+		const sigset_t __user *, sigmask, size_t, sigsetsize)
+{
+	int error, ms;
+
+	error = ep_timeout_to_ms(timeout, &ms);
+	if (error)
+		return error;
+
+	error = set_user_sigmask(sigmask, sigsetsize);
+	if (error)
+		return error;
+
+	error = do_epoll_wait(epfd, events, maxevents, ms);
+	restore_saved_sigmask_unless(error == -EINTR);
+
+	return error;
+}
+
+#ifdef CONFIG_COMPAT
+COMPAT_SYSCALL_DEFINE6(epoll_pwait2, int, epfd,
+			struct epoll_event __user *, events,
+			int, maxevents,
+			const struct __kernel_timespec __user *, timeout,
+			const compat_sigset_t __user *, sigmask,
+			compat_size_t, sigsetsize)
+{
+	long err;
+	int ms;
+
+	err = ep_timeout_to_ms(timeout, &ms);
+	if (err)
+		return err;
+
+	err = set_compat_user_sigmask(sigmask, sigsetsize);
+	if (err)
+		return err;
+
+	err = do_epoll_wait(epfd, events, maxevents, ms);
+	restore_saved_sigmask_unless(err == -EINTR);
+
+	return err;
+}
+#endif
+
 static int __init eventpoll_init(void)
 {
 	struct sysinfo si;
