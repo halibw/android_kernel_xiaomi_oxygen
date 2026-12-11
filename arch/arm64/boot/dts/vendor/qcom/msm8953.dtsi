@@ -1505,6 +1505,8 @@
 
 	rpm_bus: qcom,rpm-smd {
 		compatible = "qcom,rpm-smd";
+		/* The 5.4 rpm-smd driver masks this IRQ before RPM sleep */
+		interrupts = <GIC_SPI 168 IRQ_TYPE_EDGE_RISING>;
 		rpm-channel-name = "rpm_requests";
 		rpm-channel-type = <15>; /* SMD_APPS_RPM */
 		};
