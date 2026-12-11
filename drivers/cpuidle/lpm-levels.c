@@ -20,6 +20,7 @@
 #include <linux/tick.h>
 #include <linux/suspend.h>
 #include <linux/pm_qos.h>
+#include <linux/psci.h>
 #include <linux/of_platform.h>
 #include <linux/smp.h>
 #include <linux/dma-mapping.h>
@@ -1384,7 +1385,7 @@ static bool psci_enter_sleep(struct lpm_cpu *cpu, int idx, bool from_idle)
 			0xdeaffeed, 0xdeaffeed, from_idle);
 	stop_critical_timings();
 
-	success = !arm_cpuidle_suspend(state_id);
+	success = !psci_cpu_suspend_enter(state_id);
 
 	start_critical_timings();
 	update_debug_pc_event(CPU_EXIT, state_id,
