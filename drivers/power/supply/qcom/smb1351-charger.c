@@ -485,6 +485,7 @@ struct smb1351_charger {
 	int			parallel_pin_polarity_setting;
 	struct power_supply_desc	parallel_psy_d;
 	struct power_supply	*parallel_psy;
+	struct mutex		parallel_config_lock;
 
 	struct mutex		irq_complete;
 
@@ -2642,6 +2643,13 @@ static int smb1351_parallel_set_chg_suspend(struct smb1351_charger *chip,
 			return rc;
 		}
 
+		/*
+		 * Start from the minimum fast charge current, as the 3.18
+		 * driver did. The master sets the real share with
+		 * CONSTANT_CHARGE_CURRENT_MAX later; before that the target
+		 * is 0 and smb1351_fastchg_current_set() rejects it.
+		 */
+		chip->target_fastchg_current_max_ma = SMB1351_CHG_FAST_MIN_MA;
 		rc = smb1351_fastchg_current_set(chip,
 					chip->target_fastchg_current_max_ma);
 		if (rc) {
@@ -2735,7 +2743,9 @@ static int smb1351_parallel_set_property(struct power_supply *psy,
 			rc = smb1351_usb_suspend(chip, USER, !val->intval);
 		break;
 	case POWER_SUPPLY_PROP_PRESENT:
+		mutex_lock(&chip->parallel_config_lock);
 		rc = smb1351_parallel_set_chg_suspend(chip, !val->intval);
+		mutex_unlock(&chip->parallel_config_lock);
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
 		chip->target_fastchg_current_max_ma =
@@ -2745,16 +2755,32 @@ static int smb1351_parallel_set_property(struct power_supply *psy,
 					chip->target_fastchg_current_max_ma);
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
-		index = smb1351_get_closest_usb_setpoint(val->intval / 1000);
-		chip->usb_psy_ma = usb_chg_current[index];
+		/*
+		 * qpnp-smbcharger sends SUSPEND_CURRENT_MA (2 mA) to stop the
+		 * slave input. Pass that through, as the 3.18 driver did;
+		 * the closest setpoint would turn it into 500 mA.
+		 */
+		if (val->intval / 1000 <= SUSPEND_CURRENT_MA) {
+			chip->usb_psy_ma = SUSPEND_CURRENT_MA;
+		} else {
+			index = smb1351_get_closest_usb_setpoint(
+							val->intval / 1000);
+			chip->usb_psy_ma = usb_chg_current[index];
+		}
 		if (!chip->parallel_charger_suspended)
 			rc = smb1351_set_usb_chg_current(chip,
 						chip->usb_psy_ma);
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
-		chip->vfloat_mv = val->intval / 1000;
-		if (!chip->parallel_charger_suspended)
+		/* qpnp-smbcharger sends the float voltage in mV */
+		if (!chip->parallel_charger_suspended &&
+				chip->vfloat_mv != val->intval) {
 			rc = smb1351_float_voltage_set(chip, val->intval);
+			if (!rc)
+				chip->vfloat_mv = val->intval;
+		} else {
+			chip->vfloat_mv = val->intval;
+		}
 		break;
 	default:
 		return -EINVAL;
@@ -2834,6 +2860,43 @@ static int smb1351_parallel_get_property(struct power_supply *psy,
 	return 0;
 }
 
+/*
+ * The SMB1351 leaves reset as a standalone charger: input not suspended,
+ * charging enabled by the EN pin, float voltage 4.50 V. In parallel mode
+ * nothing writes it until qpnp-smbcharger sends PRESENT=1, and that never
+ * happens on an SDP, so the chip charged the battery on its own, past the
+ * master's float voltage and past any charge limit. Take suspend control
+ * over I2C and suspend the input here; the master configures and resumes
+ * the slave when parallel charging is allowed.
+ */
+static void smb1351_parallel_park(struct smb1351_charger *chip)
+{
+	int rc;
+
+	rc = smb_chip_get_version(chip);
+	if (rc) {
+		pr_err("Couldn't read the parallel charger rc=%d\n", rc);
+		return;
+	}
+
+	rc = smb1351_enable_volatile_writes(chip);
+	if (!rc && chip->vfloat_mv != -EINVAL)
+		rc = smb1351_float_voltage_set(chip, chip->vfloat_mv);
+	if (!rc)
+		rc = smb1351_masked_write(chip, VARIOUS_FUNC_REG,
+				SUSPEND_MODE_CTRL_BIT,
+				SUSPEND_MODE_CTRL_BY_I2C);
+	if (!rc)
+		rc = smb1351_usb_suspend(chip, CURRENT, true);
+	if (rc) {
+		pr_err("Couldn't suspend the parallel charger rc=%d\n", rc);
+		return;
+	}
+
+	chip->usb_psy_ma = SUSPEND_CURRENT_MA;
+	pr_info("parallel charger suspended until the master enables it\n");
+}
+
 static int smb1351_parallel_charger_probe(struct i2c_client *client,
 				const struct i2c_device_id *id)
 {
@@ -2872,8 +2935,12 @@ static int smb1351_parallel_charger_probe(struct i2c_client *client,
 				EN_BY_PIN_HIGH_ENABLE : EN_BY_PIN_LOW_ENABLE;
 
 	i2c_set_clientdata(client, chip);
+	mutex_init(&chip->parallel_config_lock);
 
-	chip->parallel_psy_d.name = "parallel";
+	smb1351_parallel_park(chip);
+
+	/* qpnp-smbcharger looks the slave up by this name */
+	chip->parallel_psy_d.name = "usb-parallel";
 	chip->parallel_psy_d.type = POWER_SUPPLY_TYPE_UNKNOWN;
 	chip->parallel_psy_d.get_property = smb1351_parallel_get_property;
 	chip->parallel_psy_d.set_property = smb1351_parallel_set_property;
