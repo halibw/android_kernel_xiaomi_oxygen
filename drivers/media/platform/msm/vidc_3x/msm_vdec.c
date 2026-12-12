@@ -668,6 +668,27 @@ static u32 get_output_frame_size(struct msm_vidc_inst *inst,
 {
 	u32 frame_size = fmt->get_frame_size(plane,
 					height, width);
+	struct hal_buffer_requirements *bufreq;
+
+	/*
+	 * The firmware can ask for a larger output buffer than the
+	 * msm_media_info.h formula: the VP9 decoder wants 24 more bytes
+	 * for NV12 UBWC (3342360 vs 3342336 for 1080x1920). If the client
+	 * allocates the formula size, the firmware rejects the minimum
+	 * buffer size set in start_streaming() ("Actual buffer size is
+	 * less than default for Output", session error 0x1017) and every
+	 * VP9 session rendering to a surface fails. Use the firmware
+	 * requirement when it is larger, rounded up to 4096 like the
+	 * formula: the OMX component rejects an output buffer size that
+	 * is not a multiple of its 4096 byte alignment.
+	 */
+	if (plane == 0) {
+		bufreq = get_buff_req_buffer(inst,
+				msm_comm_get_hal_output_buffer(inst));
+		if (bufreq && bufreq->buffer_size > frame_size)
+			frame_size = MSM_MEDIA_ALIGN(bufreq->buffer_size,
+						4096);
+	}
 
 	if (inst->flags & VIDC_SECURE) {
 		u32 alignment = inst->core->resources.slave_side_cp ?
