@@ -729,6 +729,8 @@ static void smbchg_screen_on_work(struct work_struct *work)
 	mutex_unlock(&chip->therm_lvl_lock);
 }
 
+static void smbchg_parallel_usb_check_ok(struct smbchg_chip *chip);
+
 #define SCREEN_ON_CHECK_MS	90000
 #define SCREEN_OFF_CHECK_MS	5000
 static int fb_notifier_callback(struct notifier_block *self,
@@ -737,6 +739,7 @@ static int fb_notifier_callback(struct notifier_block *self,
 	struct fb_event *evdata = data;
 	int screen_check_ms;
 	int *blank;
+	bool screen_off = false;
 	struct smbchg_chip *chip =
 			container_of(self, struct smbchg_chip, fb_notif);
 
@@ -751,6 +754,7 @@ static int fb_notifier_callback(struct notifier_block *self,
 			pr_info("screen on\n");
 		} else if (*blank == FB_BLANK_POWERDOWN) {
 			chip->screen_on = false;
+			screen_off = true;
 			screen_check_ms = SCREEN_OFF_CHECK_MS;
 			pr_info("screen off\n");
 		}
@@ -764,6 +768,23 @@ static int fb_notifier_callback(struct notifier_block *self,
 		}
 	}
 	mutex_unlock(&chip->screen_lock);
+
+	/*
+	 * Apply the screen-off limits right away. The delayed check above
+	 * is cancelled by smbchg_suspend(), and with the screen off the
+	 * phone usually suspends before it runs. The screen-on limits
+	 * (1200 mA input and 1800 mA FCC on oxygen, parallel charging off)
+	 * then stayed until the charger was unplugged.
+	 */
+	if (screen_off && chip->usb_present) {
+		mutex_lock(&chip->therm_lvl_lock);
+		smbchg_therm_charging(chip, false);
+		mutex_unlock(&chip->therm_lvl_lock);
+		pr_info("screen off: thermal level %d limits applied\n",
+			chip->therm_lvl_sel);
+		/* the input limit may have gone up: recheck parallel */
+		smbchg_parallel_usb_check_ok(chip);
+	}
 	return 0;
 }
 #endif
