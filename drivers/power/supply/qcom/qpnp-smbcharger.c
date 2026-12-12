@@ -2414,6 +2414,16 @@ static bool smbchg_is_parallel_usb_ok(struct smbchg_chip *chip,
 		return false;
 	}
 
+	/*
+	 * BATTCHG_SUSPEND only clears EN_BAT_CHG on the PMI. The slave has
+	 * its own charge path, so keep it off while battery charging is
+	 * suspended (charge limit in the health HAL, fake battery, ...).
+	 */
+	if (get_effective_result_locked(chip->battchg_suspend_votable) > 0) {
+		pr_smb(PR_STATUS, "Battery charging suspended, skipping\n");
+		return false;
+	}
+
 	if (fcc_ma < 0) {
 		pr_err("no voters for fcc! Can't enable parallel\n");
 		return false;
@@ -2622,6 +2632,9 @@ static int charging_suspend_vote_cb(struct votable *votable, void *data,
 			"Couldn't configure batt chg: 0x%x rc = %d\n",
 			!suspend, rc);
 	}
+
+	/* stop or restart the parallel charger together with the PMI */
+	smbchg_parallel_usb_check_ok(chip);
 
 	return rc;
 }
