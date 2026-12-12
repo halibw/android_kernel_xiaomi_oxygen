@@ -484,6 +484,15 @@ module_param_named(
 	int, 00600
 );
 
+/*
+ * When set (default), the "screen on" thermal tables are used while the
+ * screen is on, which limits charging even at thermal level 0. Clear it
+ * to always use the screen-off tables; the thermal levels still apply.
+ * The module parameter (screen_on_limits) is defined with the screen
+ * notifier code below: writing it re-applies the current limits.
+ */
+static bool smbchg_screen_on_limits = true;
+
 #define pr_smb(reason, fmt, ...)				\
 	do {							\
 		if (smbchg_debug_mask & (reason))		\
@@ -646,6 +655,9 @@ static int smbchg_therm_charging(struct smbchg_chip *chip, bool on)
 	if (chip->therm_lvl_sel >= MAX_TEMP_LEVEL)
 		return 0;
 
+	if (!smbchg_screen_on_limits)
+		on = false;
+
 	if (on) {
 		/* screen on */
 		if (is_hvdcp_present(chip)
@@ -787,6 +799,40 @@ static int fb_notifier_callback(struct notifier_block *self,
 	}
 	return 0;
 }
+
+static struct smbchg_chip *smbchg_param_chip;
+
+static int screen_on_limits_set(const char *val,
+				const struct kernel_param *kp)
+{
+	struct smbchg_chip *chip = smbchg_param_chip;
+	int rc;
+
+	rc = param_set_bool(val, kp);
+	if (rc || !chip)
+		return rc;
+
+	/*
+	 * Re-apply the limits for the current screen state and thermal
+	 * level. The thermal level itself is left alone; at the highest
+	 * level smbchg_therm_charging() changes nothing.
+	 */
+	if (chip->usb_present) {
+		mutex_lock(&chip->therm_lvl_lock);
+		smbchg_therm_charging(chip, chip->screen_on);
+		mutex_unlock(&chip->therm_lvl_lock);
+		smbchg_parallel_usb_check_ok(chip);
+	}
+	pr_info("screen_on_limits=%d\n", smbchg_screen_on_limits);
+	return 0;
+}
+
+static const struct kernel_param_ops screen_on_limits_ops = {
+	.set = screen_on_limits_set,
+	.get = param_get_bool,
+};
+module_param_cb(screen_on_limits, &screen_on_limits_ops,
+		&smbchg_screen_on_limits, 0600);
 #endif
 
 static bool is_bms_psy_present(struct smbchg_chip *chip)
@@ -8605,6 +8651,7 @@ static int smbchg_probe(struct platform_device *pdev)
 	chip->fb_notif.notifier_call = fb_notifier_callback;
 	fb_register_client(&chip->fb_notif);
 	INIT_DELAYED_WORK(&chip->screen_on_work, smbchg_screen_on_work);
+	smbchg_param_chip = chip;
 #endif
 
 	dev_info(chip->dev,
@@ -8649,6 +8696,9 @@ static int smbchg_remove(struct platform_device *pdev)
 {
 	struct smbchg_chip *chip = dev_get_drvdata(&pdev->dev);
 
+#if defined(CONFIG_FB)
+	smbchg_param_chip = NULL;
+#endif
 	debugfs_remove_recursive(chip->debug_root);
 
 	destroy_votable(chip->aicl_deglitch_short_votable);
