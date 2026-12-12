@@ -23,6 +23,8 @@
 /* msm8953-oxygen.dtsi */
 &usb3 {
 	qcom,detect-dpdm-floating;
+	/* report the SDP current from enumeration to qpnp-smbcharger */
+	qcom,usb-charger;
 };
 /* NOTE: Needs adaption */
 &pm8953_gpios {

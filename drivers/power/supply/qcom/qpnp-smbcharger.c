@@ -5795,6 +5795,36 @@ static int smbchg_set_sdp_current(struct smbchg_chip *chip, int current_ma)
 	return 0;
 }
 
+/*
+ * dwc3-msm on 5.4 reads the charger type as POWER_SUPPLY_PROP_USB_TYPE
+ * and only reports the configured SDP current when it is SDP.
+ */
+static enum power_supply_usb_type smbchg_usb_psy_usb_types[] = {
+	POWER_SUPPLY_USB_TYPE_UNKNOWN,
+	POWER_SUPPLY_USB_TYPE_SDP,
+	POWER_SUPPLY_USB_TYPE_DCP,
+	POWER_SUPPLY_USB_TYPE_CDP,
+	POWER_SUPPLY_USB_TYPE_ACA,
+};
+
+static int smbchg_get_usb_type(struct smbchg_chip *chip)
+{
+	switch (chip->usb_supply_type) {
+	case POWER_SUPPLY_TYPE_USB:
+		return POWER_SUPPLY_USB_TYPE_SDP;
+	case POWER_SUPPLY_TYPE_USB_CDP:
+		return POWER_SUPPLY_USB_TYPE_CDP;
+	case POWER_SUPPLY_TYPE_USB_DCP:
+	case POWER_SUPPLY_TYPE_USB_HVDCP:
+	case POWER_SUPPLY_TYPE_USB_HVDCP_3:
+		return POWER_SUPPLY_USB_TYPE_DCP;
+	case POWER_SUPPLY_TYPE_USB_ACA:
+		return POWER_SUPPLY_USB_TYPE_ACA;
+	default:
+		return POWER_SUPPLY_USB_TYPE_UNKNOWN;
+	}
+}
+
 static int smbchg_usb_get_property(struct power_supply *psy,
 				  enum power_supply_property psp,
 				  union power_supply_propval *val)
@@ -5802,8 +5832,12 @@ static int smbchg_usb_get_property(struct power_supply *psy,
 	struct smbchg_chip *chip = power_supply_get_drvdata(psy);
 
 	switch (psp) {
+	case POWER_SUPPLY_PROP_USB_TYPE:
+		val->intval = smbchg_get_usb_type(chip);
+		break;
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
 	case POWER_SUPPLY_PROP_SDP_CURRENT_MAX:
+	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 		if (chip->usb_icl_votable)
 			val->intval = get_client_vote(chip->usb_icl_votable,
 						PSY_ICL_VOTER) * 1000;
@@ -5843,7 +5877,10 @@ static int smbchg_usb_set_property(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
 	case POWER_SUPPLY_PROP_SDP_CURRENT_MAX:
+	/* dwc3-msm on 5.4 reports the SDP current as INPUT_CURRENT_LIMIT */
+	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 		smbchg_set_sdp_current(chip, val->intval / 1000);
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -5858,6 +5895,7 @@ smbchg_usb_is_writeable(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
 	case POWER_SUPPLY_PROP_SDP_CURRENT_MAX:
+	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 		return 1;
 	default:
 		break;
@@ -5880,6 +5918,8 @@ static enum power_supply_property smbchg_usb_properties[] = {
 	POWER_SUPPLY_PROP_REAL_TYPE,
 	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_SDP_CURRENT_MAX,
+	POWER_SUPPLY_PROP_USB_TYPE,
+	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
 };
 
 #define CHARGE_OUTPUT_VTG_RATIO		840
@@ -8429,6 +8469,8 @@ static int smbchg_probe(struct platform_device *pdev)
 	chip->usb_psy_d.set_property = smbchg_usb_set_property;
 	chip->usb_psy_d.properties = smbchg_usb_properties;
 	chip->usb_psy_d.num_properties = ARRAY_SIZE(smbchg_usb_properties);
+	chip->usb_psy_d.usb_types = smbchg_usb_psy_usb_types;
+	chip->usb_psy_d.num_usb_types = ARRAY_SIZE(smbchg_usb_psy_usb_types);
 	chip->usb_psy_d.property_is_writeable = smbchg_usb_is_writeable;
 
 	usb_psy_cfg.drv_data = chip;
