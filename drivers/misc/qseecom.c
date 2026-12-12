@@ -1877,8 +1877,23 @@ static int __qseecom_decrease_clk_ref_count(enum qseecom_ce_hw_instance ce)
 	else
 		qclk = &qseecom.ce_drv;
 
-	if (qclk->clk_access_cnt > 0) {
+	/*
+	 * Only drop the reference held by the scale-down timer, never the
+	 * last one: that one belongs to the request that has just enabled
+	 * the clocks. qseecom_resume() arms the timer without taking a
+	 * clock reference (clk_access_cnt == 0 with a non-zero
+	 * cumulative_mode). Dropping the request's reference then left the
+	 * CE clocks prepared with a zero count, so the next request
+	 * prepared them again. Each request repeated that and the clocks
+	 * were never unprepared; on oxygen gcc_crypto_clk ended up
+	 * prepared dozens of times, which keeps GPLL0 and the XO vote on
+	 * in suspend. The timer releases the remaining reference when it
+	 * expires.
+	 */
+	if (qclk->clk_access_cnt > 1) {
 		qclk->clk_access_cnt--;
+	} else if (qclk->clk_access_cnt == 1) {
+		pr_debug("scale-down timer held no clock reference\n");
 	} else {
 		pr_err("Invalid clock ref count %d\n", qclk->clk_access_cnt);
 		ret = -EINVAL;
