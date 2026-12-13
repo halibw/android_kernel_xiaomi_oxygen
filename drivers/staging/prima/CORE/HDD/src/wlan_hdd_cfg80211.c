@@ -17475,8 +17475,10 @@ int wlan_hdd_cfg80211_set_privacy(hdd_adapter_t *pAdapter,
         {
             pWextState->wpaVersion = IW_AUTH_WPA_VERSION_WPA;
         }
-        else if (NL80211_WPA_VERSION_2 == req->crypto.wpa_versions)
+        else if (req->crypto.wpa_versions & (NL80211_WPA_VERSION_2 |
+                                             NL80211_WPA_VERSION_3))
         {
+            /* WEXT uses WPA2 for RSN. The AKM selects SAE for WPA3. */
             pWextState->wpaVersion = IW_AUTH_WPA_VERSION_WPA2;
         }
     }
