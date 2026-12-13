@@ -94,6 +94,7 @@
 #include "vos_diag_core_event.h"
 
 #include "vos_api.h"
+#include <linux/printk.h>
 
 /*===========================================================================
    WLAN DAL Control Path Internal Data Definitions and Declarations
@@ -28634,6 +28635,8 @@ WDI_ProcessPrefNetworkFoundInd
   WDI_LowLevelIndType   wdiInd;
   tpPrefNetwFoundParams pNetwFoundParams;
   wpt_uint32 msgsize;
+  wpt_uint32 frameOffset;
+  wpt_boolean hasFreq;
 
 
   /*-------------------------------------------------------------------------
@@ -28652,6 +28655,35 @@ WDI_ProcessPrefNetworkFoundInd
     Extract indication and send it to UMAC
   -------------------------------------------------------------------------*/
   pNetwFoundParams = (tpPrefNetwFoundParams)(pEventData->pEventData);
+
+  /*
+   * Older WCNSS firmware sends this indication without the trailing freq
+   * field of tPrefNetwFoundParams, so the beacon/probe response starts
+   * sizeof(freq) bytes earlier. Reading it at sizeof(tPrefNetwFoundParams)
+   * shifts the whole frame by 4 bytes: the BSSID becomes the last two
+   * BSSID bytes followed by the sequence control and the timestamp, the
+   * SSID is lost, and the scan result is dropped as having an invalid
+   * SSID. PNO then never finds a saved network, so the device does not
+   * join Wi-Fi while the screen is off. Tell the two layouts apart by
+   * the size of the message.
+   */
+  hasFreq = eWLAN_PAL_TRUE;
+  frameOffset = sizeof(tPrefNetwFoundParams);
+  if (pEventData->uEventDataSize <
+      sizeof(tPrefNetwFoundParams) + pNetwFoundParams->frameLength)
+  {
+     hasFreq = eWLAN_PAL_FALSE;
+     frameOffset = sizeof(tPrefNetwFoundParams) - sizeof(pNetwFoundParams->freq);
+     pr_info_once("wlan: PNO network found indication without freq (size %u, frame %u)\n",
+                  pEventData->uEventDataSize, pNetwFoundParams->frameLength);
+  }
+  if (pEventData->uEventDataSize < frameOffset + pNetwFoundParams->frameLength)
+  {
+     WPAL_TRACE( eWLAN_MODULE_DAL_CTRL, eWLAN_PAL_TRACE_LEVEL_ERROR,
+                 "%s: Invalid frame length %u for message size %u", __func__,
+                 pNetwFoundParams->frameLength, pEventData->uEventDataSize);
+     return WDI_STATUS_E_FAILURE;
+  }
 
   msgsize = sizeof(tPrefNetwFoundParams) + pNetwFoundParams->frameLength;
   wdiInd.wdiIndicationData.wdiPrefNetworkFoundInd.pData =
@@ -28673,9 +28705,10 @@ WDI_ProcessPrefNetworkFoundInd
   wdiInd.wdiIndicationData.wdiPrefNetworkFoundInd.rssi = pNetwFoundParams->rssi;
   wdiInd.wdiIndicationData.wdiPrefNetworkFoundInd.frameLength =
       pNetwFoundParams->frameLength;
-  wdiInd.wdiIndicationData.wdiPrefNetworkFoundInd.freq = pNetwFoundParams->freq;
+  wdiInd.wdiIndicationData.wdiPrefNetworkFoundInd.freq =
+      hasFreq ? pNetwFoundParams->freq : 0;
   wpalMemoryCopy( wdiInd.wdiIndicationData.wdiPrefNetworkFoundInd.pData,
-      (wpt_uint8 *)pEventData->pEventData + sizeof(tPrefNetwFoundParams),
+      (wpt_uint8 *)pEventData->pEventData + frameOffset,
       pNetwFoundParams->frameLength);
 
   /*Fill in the indication parameters*/
