@@ -13,6 +13,7 @@
  */
 
 #define CREATE_TRACE_POINTS
+#include <linux/atomic.h>
 #include "msm_vidc_common.h"
 #define MAX_SSR_STRING_LEN 10
 #include "msm_vidc_debug.h"
@@ -423,6 +424,8 @@ static const struct file_operations inst_info_fops = {
 	.release = inst_info_release,
 };
 
+static atomic_t inst_debugfs_id = ATOMIC_INIT(0);
+
 struct dentry *msm_vidc_debugfs_init_inst(struct msm_vidc_inst *inst,
 		struct dentry *parent)
 {
@@ -434,7 +437,13 @@ struct dentry *msm_vidc_debugfs_init_inst(struct msm_vidc_inst *inst,
 		dprintk(VIDC_ERR, "Invalid params, inst: %pK\n", inst);
 		goto exit;
 	}
-	snprintf(debugfs_name, MAX_DEBUGFS_NAME, "inst_%pK", inst);
+	/*
+	 * %pK prints 0 when kptr_restrict is set, so every instance used to get
+	 * the same "inst_0000000000000000" name and a second concurrent session
+	 * failed with -EEXIST. Use a running counter instead.
+	 */
+	snprintf(debugfs_name, MAX_DEBUGFS_NAME, "inst_%u",
+		(unsigned int)atomic_inc_return(&inst_debugfs_id));
 
 	idata = kzalloc(sizeof(struct core_inst_pair), GFP_KERNEL);
 	if (!idata) {
@@ -446,14 +455,15 @@ struct dentry *msm_vidc_debugfs_init_inst(struct msm_vidc_inst *inst,
 	idata->inst = inst;
 
 	dir = debugfs_create_dir(debugfs_name, parent);
-	if (!dir) {
+	if (IS_ERR_OR_NULL(dir)) {
 		dprintk(VIDC_ERR, "Failed to create debugfs for msm_vidc\n");
+		dir = NULL;
 		goto failed_create_dir;
 	}
 
 	info = debugfs_create_file("info", 0444, dir,
 			idata, &inst_info_fops);
-	if (!info) {
+	if (IS_ERR_OR_NULL(info)) {
 		dprintk(VIDC_ERR, "debugfs_create_file: fail\n");
 		goto failed_create_file;
 	}
