@@ -484,6 +484,15 @@ module_param_named(
 	int, 00600
 );
 
+/*
+ * When set (default), the "screen on" thermal tables are used while the
+ * screen is on, which limits charging even at thermal level 0. Clear it
+ * to always use the screen-off tables; the thermal levels still apply.
+ * The module parameter (screen_on_limits) is defined with the screen
+ * notifier code below: writing it re-applies the current limits.
+ */
+static bool smbchg_screen_on_limits = true;
+
 #define pr_smb(reason, fmt, ...)				\
 	do {							\
 		if (smbchg_debug_mask & (reason))		\
@@ -646,6 +655,9 @@ static int smbchg_therm_charging(struct smbchg_chip *chip, bool on)
 	if (chip->therm_lvl_sel >= MAX_TEMP_LEVEL)
 		return 0;
 
+	if (!smbchg_screen_on_limits)
+		on = false;
+
 	if (on) {
 		/* screen on */
 		if (is_hvdcp_present(chip)
@@ -729,6 +741,8 @@ static void smbchg_screen_on_work(struct work_struct *work)
 	mutex_unlock(&chip->therm_lvl_lock);
 }
 
+static void smbchg_parallel_usb_check_ok(struct smbchg_chip *chip);
+
 #define SCREEN_ON_CHECK_MS	90000
 #define SCREEN_OFF_CHECK_MS	5000
 static int fb_notifier_callback(struct notifier_block *self,
@@ -737,6 +751,7 @@ static int fb_notifier_callback(struct notifier_block *self,
 	struct fb_event *evdata = data;
 	int screen_check_ms;
 	int *blank;
+	bool screen_off = false;
 	struct smbchg_chip *chip =
 			container_of(self, struct smbchg_chip, fb_notif);
 
@@ -751,6 +766,7 @@ static int fb_notifier_callback(struct notifier_block *self,
 			pr_info("screen on\n");
 		} else if (*blank == FB_BLANK_POWERDOWN) {
 			chip->screen_on = false;
+			screen_off = true;
 			screen_check_ms = SCREEN_OFF_CHECK_MS;
 			pr_info("screen off\n");
 		}
@@ -764,8 +780,59 @@ static int fb_notifier_callback(struct notifier_block *self,
 		}
 	}
 	mutex_unlock(&chip->screen_lock);
+
+	/*
+	 * Apply the screen-off limits right away. The delayed check above
+	 * is cancelled by smbchg_suspend(), and with the screen off the
+	 * phone usually suspends before it runs. The screen-on limits
+	 * (1200 mA input and 1800 mA FCC on oxygen, parallel charging off)
+	 * then stayed until the charger was unplugged.
+	 */
+	if (screen_off && chip->usb_present) {
+		mutex_lock(&chip->therm_lvl_lock);
+		smbchg_therm_charging(chip, false);
+		mutex_unlock(&chip->therm_lvl_lock);
+		pr_info("screen off: thermal level %d limits applied\n",
+			chip->therm_lvl_sel);
+		/* the input limit may have gone up: recheck parallel */
+		smbchg_parallel_usb_check_ok(chip);
+	}
 	return 0;
 }
+
+static struct smbchg_chip *smbchg_param_chip;
+
+static int screen_on_limits_set(const char *val,
+				const struct kernel_param *kp)
+{
+	struct smbchg_chip *chip = smbchg_param_chip;
+	int rc;
+
+	rc = param_set_bool(val, kp);
+	if (rc || !chip)
+		return rc;
+
+	/*
+	 * Re-apply the limits for the current screen state and thermal
+	 * level. The thermal level itself is left alone; at the highest
+	 * level smbchg_therm_charging() changes nothing.
+	 */
+	if (chip->usb_present) {
+		mutex_lock(&chip->therm_lvl_lock);
+		smbchg_therm_charging(chip, chip->screen_on);
+		mutex_unlock(&chip->therm_lvl_lock);
+		smbchg_parallel_usb_check_ok(chip);
+	}
+	pr_info("screen_on_limits=%d\n", smbchg_screen_on_limits);
+	return 0;
+}
+
+static const struct kernel_param_ops screen_on_limits_ops = {
+	.set = screen_on_limits_set,
+	.get = param_get_bool,
+};
+module_param_cb(screen_on_limits, &screen_on_limits_ops,
+		&smbchg_screen_on_limits, 0600);
 #endif
 
 static bool is_bms_psy_present(struct smbchg_chip *chip)
@@ -2414,6 +2481,16 @@ static bool smbchg_is_parallel_usb_ok(struct smbchg_chip *chip,
 		return false;
 	}
 
+	/*
+	 * BATTCHG_SUSPEND only clears EN_BAT_CHG on the PMI. The slave has
+	 * its own charge path, so keep it off while battery charging is
+	 * suspended (charge limit in the health HAL, fake battery, ...).
+	 */
+	if (get_effective_result_locked(chip->battchg_suspend_votable) > 0) {
+		pr_smb(PR_STATUS, "Battery charging suspended, skipping\n");
+		return false;
+	}
+
 	if (fcc_ma < 0) {
 		pr_err("no voters for fcc! Can't enable parallel\n");
 		return false;
@@ -2622,6 +2699,9 @@ static int charging_suspend_vote_cb(struct votable *votable, void *data,
 			"Couldn't configure batt chg: 0x%x rc = %d\n",
 			!suspend, rc);
 	}
+
+	/* stop or restart the parallel charger together with the PMI */
+	smbchg_parallel_usb_check_ok(chip);
 
 	return rc;
 }
@@ -5782,6 +5862,36 @@ static int smbchg_set_sdp_current(struct smbchg_chip *chip, int current_ma)
 	return 0;
 }
 
+/*
+ * dwc3-msm on 5.4 reads the charger type as POWER_SUPPLY_PROP_USB_TYPE
+ * and only reports the configured SDP current when it is SDP.
+ */
+static enum power_supply_usb_type smbchg_usb_psy_usb_types[] = {
+	POWER_SUPPLY_USB_TYPE_UNKNOWN,
+	POWER_SUPPLY_USB_TYPE_SDP,
+	POWER_SUPPLY_USB_TYPE_DCP,
+	POWER_SUPPLY_USB_TYPE_CDP,
+	POWER_SUPPLY_USB_TYPE_ACA,
+};
+
+static int smbchg_get_usb_type(struct smbchg_chip *chip)
+{
+	switch (chip->usb_supply_type) {
+	case POWER_SUPPLY_TYPE_USB:
+		return POWER_SUPPLY_USB_TYPE_SDP;
+	case POWER_SUPPLY_TYPE_USB_CDP:
+		return POWER_SUPPLY_USB_TYPE_CDP;
+	case POWER_SUPPLY_TYPE_USB_DCP:
+	case POWER_SUPPLY_TYPE_USB_HVDCP:
+	case POWER_SUPPLY_TYPE_USB_HVDCP_3:
+		return POWER_SUPPLY_USB_TYPE_DCP;
+	case POWER_SUPPLY_TYPE_USB_ACA:
+		return POWER_SUPPLY_USB_TYPE_ACA;
+	default:
+		return POWER_SUPPLY_USB_TYPE_UNKNOWN;
+	}
+}
+
 static int smbchg_usb_get_property(struct power_supply *psy,
 				  enum power_supply_property psp,
 				  union power_supply_propval *val)
@@ -5789,8 +5899,12 @@ static int smbchg_usb_get_property(struct power_supply *psy,
 	struct smbchg_chip *chip = power_supply_get_drvdata(psy);
 
 	switch (psp) {
+	case POWER_SUPPLY_PROP_USB_TYPE:
+		val->intval = smbchg_get_usb_type(chip);
+		break;
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
 	case POWER_SUPPLY_PROP_SDP_CURRENT_MAX:
+	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 		if (chip->usb_icl_votable)
 			val->intval = get_client_vote(chip->usb_icl_votable,
 						PSY_ICL_VOTER) * 1000;
@@ -5830,7 +5944,10 @@ static int smbchg_usb_set_property(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
 	case POWER_SUPPLY_PROP_SDP_CURRENT_MAX:
+	/* dwc3-msm on 5.4 reports the SDP current as INPUT_CURRENT_LIMIT */
+	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 		smbchg_set_sdp_current(chip, val->intval / 1000);
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -5845,6 +5962,7 @@ smbchg_usb_is_writeable(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
 	case POWER_SUPPLY_PROP_SDP_CURRENT_MAX:
+	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 		return 1;
 	default:
 		break;
@@ -5867,6 +5985,8 @@ static enum power_supply_property smbchg_usb_properties[] = {
 	POWER_SUPPLY_PROP_REAL_TYPE,
 	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_SDP_CURRENT_MAX,
+	POWER_SUPPLY_PROP_USB_TYPE,
+	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
 };
 
 #define CHARGE_OUTPUT_VTG_RATIO		840
@@ -8416,6 +8536,8 @@ static int smbchg_probe(struct platform_device *pdev)
 	chip->usb_psy_d.set_property = smbchg_usb_set_property;
 	chip->usb_psy_d.properties = smbchg_usb_properties;
 	chip->usb_psy_d.num_properties = ARRAY_SIZE(smbchg_usb_properties);
+	chip->usb_psy_d.usb_types = smbchg_usb_psy_usb_types;
+	chip->usb_psy_d.num_usb_types = ARRAY_SIZE(smbchg_usb_psy_usb_types);
 	chip->usb_psy_d.property_is_writeable = smbchg_usb_is_writeable;
 
 	usb_psy_cfg.drv_data = chip;
@@ -8529,6 +8651,7 @@ static int smbchg_probe(struct platform_device *pdev)
 	chip->fb_notif.notifier_call = fb_notifier_callback;
 	fb_register_client(&chip->fb_notif);
 	INIT_DELAYED_WORK(&chip->screen_on_work, smbchg_screen_on_work);
+	smbchg_param_chip = chip;
 #endif
 
 	dev_info(chip->dev,
@@ -8573,6 +8696,9 @@ static int smbchg_remove(struct platform_device *pdev)
 {
 	struct smbchg_chip *chip = dev_get_drvdata(&pdev->dev);
 
+#if defined(CONFIG_FB)
+	smbchg_param_chip = NULL;
+#endif
 	debugfs_remove_recursive(chip->debug_root);
 
 	destroy_votable(chip->aicl_deglitch_short_votable);
