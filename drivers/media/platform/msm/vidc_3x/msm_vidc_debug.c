@@ -426,6 +426,7 @@ static const struct file_operations inst_info_fops = {
 struct dentry *msm_vidc_debugfs_init_inst(struct msm_vidc_inst *inst,
 		struct dentry *parent)
 {
+	static atomic64_t next_id = ATOMIC64_INIT(0);
 	struct dentry *dir = NULL, *info = NULL;
 	char debugfs_name[MAX_DEBUGFS_NAME];
 	struct core_inst_pair *idata = NULL;
@@ -434,7 +435,11 @@ struct dentry *msm_vidc_debugfs_init_inst(struct msm_vidc_inst *inst,
 		dprintk(VIDC_ERR, "Invalid params, inst: %pK\n", inst);
 		goto exit;
 	}
-	snprintf(debugfs_name, MAX_DEBUGFS_NAME, "inst_%pK", inst);
+	if (IS_ERR_OR_NULL(parent))
+		return NULL;
+
+	snprintf(debugfs_name, sizeof(debugfs_name), "inst_%llu",
+		 (unsigned long long)atomic64_inc_return(&next_id));
 
 	idata = kzalloc(sizeof(struct core_inst_pair), GFP_KERNEL);
 	if (!idata) {
@@ -446,29 +451,28 @@ struct dentry *msm_vidc_debugfs_init_inst(struct msm_vidc_inst *inst,
 	idata->inst = inst;
 
 	dir = debugfs_create_dir(debugfs_name, parent);
-	if (!dir) {
+	if (IS_ERR_OR_NULL(dir)) {
 		dprintk(VIDC_ERR, "Failed to create debugfs for msm_vidc\n");
 		goto failed_create_dir;
 	}
 
 	info = debugfs_create_file("info", 0444, dir,
 			idata, &inst_info_fops);
-	if (!info) {
+	if (IS_ERR_OR_NULL(info)) {
 		dprintk(VIDC_ERR, "debugfs_create_file: fail\n");
 		goto failed_create_file;
 	}
 
-	dir->d_inode->i_private = info->d_inode->i_private;
+	dir->d_inode->i_private = idata;
 	inst->debug.pdata[FRAME_PROCESSING].sampling = true;
 	return dir;
 
 failed_create_file:
 	debugfs_remove_recursive(dir);
-	dir = NULL;
 failed_create_dir:
 	kfree(idata);
 exit:
-	return dir;
+	return NULL;
 }
 
 void msm_vidc_debugfs_deinit_inst(struct msm_vidc_inst *inst)
