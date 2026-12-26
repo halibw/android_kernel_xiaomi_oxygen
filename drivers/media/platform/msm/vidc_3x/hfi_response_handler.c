@@ -17,8 +17,6 @@
 #include <linux/list.h>
 #include <linux/interrupt.h>
 #include <linux/hash.h>
-#include <linux/soc/qcom/smem.h>
-#include <soc/qcom/socinfo.h>
 #include "vidc_hfi_helper.h"
 #include "vidc_hfi_io.h"
 #include "msm_vidc_debug.h"
@@ -1941,16 +1939,13 @@ static void hfi_process_sys_get_prop_image_version(
 		struct hfi_msg_sys_property_info_packet *pkt)
 {
 	int i = 0;
-	size_t smem_block_size = 0;
-	u8 *smem_table_ptr;
-	char version[256];
-	const u32 version_string_size = 128;
-	const u32 smem_image_index_venus = 14 * 128;
+	u8 *smem_version;
+	char version[VENUS_VERSION_LENGTH + 1];
 	u8 *str_image_version;
 	int req_bytes;
 
 	req_bytes = pkt->size - sizeof(*pkt);
-	if (req_bytes < version_string_size ||
+	if (req_bytes < VENUS_VERSION_LENGTH ||
 			!pkt->rg_property_data[1] ||
 			pkt->num_properties > 1) {
 		dprintk(VIDC_ERR,
@@ -1963,7 +1958,7 @@ static void hfi_process_sys_get_prop_image_version(
 	 * characters at the start and in between. Replace the null
 	 * characters with space, to print the version info.
 	 */
-	for (i = 0; i < version_string_size; i++) {
+	for (i = 0; i < VENUS_VERSION_LENGTH; i++) {
 		if (str_image_version[i] != '\0')
 			version[i] = str_image_version[i];
 		else
@@ -1972,12 +1967,9 @@ static void hfi_process_sys_get_prop_image_version(
 	version[i] = '\0';
 	dprintk(VIDC_DBG, "F/W version: %s\n", version);
 
-	smem_table_ptr = qcom_smem_get(QCOM_SMEM_HOST_ANY,
-				SMEM_IMAGE_VERSION_TABLE, &smem_block_size);
-	if ((smem_image_index_venus + version_string_size) <= smem_block_size &&
-			smem_table_ptr)
-		memcpy(smem_table_ptr + smem_image_index_venus,
-				str_image_version, version_string_size);
+	smem_version = vidc_hfi_get_smem_version();
+	if (smem_version)
+		memcpy(smem_version, str_image_version, VENUS_VERSION_LENGTH);
 }
 
 static int hfi_process_sys_property_info(u32 device_id,

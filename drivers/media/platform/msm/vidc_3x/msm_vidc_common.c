@@ -2312,7 +2312,7 @@ static void handle_fbd(enum hal_command_response cmd, void *data)
 				vb->planes[extra_idx].length);
 		}
 		if (first_enc_frame == 1) {
-			boot_stats_init();
+			place_marker("M - First encoded frame received");
 			pr_debug("KPI: First Encoded frame received\n");
 			first_enc_frame++;
 		}
