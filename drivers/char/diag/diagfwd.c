@@ -85,29 +85,45 @@ static int has_device_tree(void)
 
 int chk_config_get_id(void)
 {
-	switch (socinfo_get_msm_cpu()) {
-	case MSM_CPU_8960:
-	case MSM_CPU_8960AB:
+	/* SoC variants in the same family share a DIAG tools ID. */
+	switch (socinfo_get_id()) {
+	case 87:	/* MSM8960 */
+	case 122:	/* MSM8660A */
+	case 123:	/* MSM8260A */
+	case 124:	/* APQ8060A */
+	case 138:	/* MSM8960AB */
+	case 139:	/* APQ8060AB */
+	case 140:	/* MSM8260AB */
+	case 141:	/* MSM8660AB */
 		return AO8960_TOOLS_ID;
-	case MSM_CPU_8064:
+	case 109:	/* APQ8064 */
+	case 130:	/* MPQ8064 */
 		return APQ8064_TOOLS_ID;
-	case MSM_CPU_8974:
+	case 126:	/* MSM8974 */
+	case 184:	/* APQ8074 */
+	case 185:	/* MSM8274 */
+	case 186:	/* MSM8674 */
 		return MSM8974_TOOLS_ID;
-	case MSM_CPU_8084:
+	case 178:	/* APQ8084 */
 		return APQ8084_TOOLS_ID;
-	case MSM_CPU_8916:
+	case 206:	/* MSM8916 */
+	case 247:	/* APQ8016 */
+	case 248:	/* MSM8216 */
+	case 249:	/* MSM8116 */
+	case 250:	/* MSM8616 */
 		return MSM8916_TOOLS_ID;
-	case MSM_CPU_8996:
+	case 246:	/* MSM8996 */
+	case 291:	/* APQ8096 */
+	case 305:	/* MSM8996SG */
+	case 310:	/* MSM8996AU */
+	case 311:	/* APQ8096AU */
+	case 312:	/* APQ8096SG */
 		return MSM_8996_TOOLS_ID;
 	default:
-		if (driver->use_device_tree) {
-			if (machine_is_msm8974())
-				return MSM8974_TOOLS_ID;
-			else
-				return 0;
-		} else {
-			return 0;
-		}
+		if (driver->use_device_tree &&
+		    of_machine_is_compatible("qcom,msm8974"))
+			return MSM8974_TOOLS_ID;
+		return 0;
 	}
 }
 
@@ -120,11 +136,10 @@ int chk_apps_only(void)
 	if (driver->use_device_tree)
 		return 1;
 
-	switch (socinfo_get_msm_cpu()) {
-	case MSM_CPU_8960:
-	case MSM_CPU_8960AB:
-	case MSM_CPU_8064:
-	case MSM_CPU_8974:
+	switch (chk_config_get_id()) {
+	case AO8960_TOOLS_ID:
+	case APQ8064_TOOLS_ID:
+	case MSM8974_TOOLS_ID:
 		return 1;
 	default:
 		return 0;

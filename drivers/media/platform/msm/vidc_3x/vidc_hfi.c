@@ -12,9 +12,27 @@
  * GNU General Public License for more details.
  */
 #include <linux/slab.h>
+#include <linux/soc/qcom/smem.h>
 #include "msm_vidc_debug.h"
 #include "vidc_hfi_api.h"
 #include "venus_hfi.h"
+
+#define SMEM_IMAGE_VERSION_TABLE	469
+#define VENUS_IMAGE_INDEX		14
+
+u8 *vidc_hfi_get_smem_version(void)
+{
+	const size_t offset = VENUS_IMAGE_INDEX * VENUS_VERSION_LENGTH;
+	size_t size;
+	u8 *table;
+
+	table = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_IMAGE_VERSION_TABLE,
+			      &size);
+	if (IS_ERR_OR_NULL(table) || size < offset + VENUS_VERSION_LENGTH)
+		return NULL;
+
+	return table + offset;
+}
 
 struct hfi_device *vidc_hfi_initialize(enum msm_vidc_hfi_type hfi_type,
 		u32 device_id, struct msm_vidc_platform_resources *res,
