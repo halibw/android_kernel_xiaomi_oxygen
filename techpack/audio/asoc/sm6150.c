@@ -15,6 +15,7 @@
 #include <linux/of_device.h>
 #include <linux/pm_qos.h>
 #include <linux/soc/qcom/fsa4480-i2c.h>
+#include <linux/sys_soc.h>
 #include <sound/core.h>
 #include <sound/soc.h>
 #include <sound/soc-dapm.h>
@@ -22,7 +23,6 @@
 #include <sound/pcm_params.h>
 #include <sound/info.h>
 #include <soc/snd_event.h>
-#include <soc/qcom/socinfo.h>
 #include <dsp/q6afe-v2.h>
 #include <dsp/q6core.h>
 #include "device_event.h"
@@ -72,9 +72,6 @@
 #define ADSP_STATE_READY_TIMEOUT_MS 3000
 #define MSM_LL_QOS_VALUE 300 /* time in us to ensure LPM doesn't go in C3/C4 */
 #define MSM_HIFI_ON 1
-
-#define SM6150_SOC_VERSION_1_0 0x00010000
-#define SM6150_SOC_MSM_ID 0x163
 
 enum {
 	SLIM_RX_0 = 0,
@@ -5090,6 +5087,10 @@ err:
 
 static int msm_int_audrx_init(struct snd_soc_pcm_runtime *rtd)
 {
+	static const struct soc_device_attribute sm6150_msm_v1[] = {
+		{ .soc_id = "355", .revision = "1.0" },
+		{ }
+	};
 	int ret = 0;
 	struct snd_soc_component *component;
 	struct snd_soc_dapm_context *dapm;
@@ -5182,11 +5183,7 @@ static int msm_int_audrx_init(struct snd_soc_pcm_runtime *rtd)
 	 * Check for MSM version and MSM ID and register wake irq
 	 * accordingly to provide compatibility to all chipsets.
 	 */
-	if (socinfo_get_id() == SM6150_SOC_MSM_ID &&
-	    socinfo_get_version() == SM6150_SOC_VERSION_1_0)
-		bolero_register_wake_irq(component, true);
-	else
-		bolero_register_wake_irq(component, false);
+	bolero_register_wake_irq(component, !!soc_device_match(sm6150_msm_v1));
 
 	codec_reg_done = true;
 	return 0;
