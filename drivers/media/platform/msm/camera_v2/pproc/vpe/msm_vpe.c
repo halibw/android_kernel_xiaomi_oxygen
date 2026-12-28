@@ -28,7 +28,6 @@
 #include <media/media-entity.h>
 #include <media/msmb_generic_buf_mgr.h>
 #include <media/msmb_pproc.h>
-#include <asm/dma-iommu.h>
 #include <linux/dma-direction.h>
 #include <linux/dma-attrs.h>
 #include <linux/dma-buf.h>

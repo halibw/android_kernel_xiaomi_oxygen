@@ -38,15 +38,16 @@ struct dma_fast_smmu_mapping {
 };
 
 #ifdef CONFIG_IOMMU_IO_PGTABLE_FAST
-int fast_smmu_init_mapping(struct device *dev,
-		struct dma_iommu_mapping *mapping);
+int fast_smmu_init_mapping(struct device *dev, struct iommu_domain *domain,
+			   struct io_pgtable_ops *pgtable_ops);
 void fast_smmu_put_dma_cookie(struct iommu_domain *domain);
 const struct dma_map_ops *fast_smmu_get_dma_ops(void);
 #else
 static inline int fast_smmu_init_mapping(struct device *dev,
-                                          struct dma_iommu_mapping *mapping)
+					 struct iommu_domain *domain,
+					 struct io_pgtable_ops *pgtable_ops)
 {
-        return -ENODEV;
+	return -ENODEV;
 }
 
 static inline void fast_smmu_put_dma_cookie(struct iommu_domain *domain) {}

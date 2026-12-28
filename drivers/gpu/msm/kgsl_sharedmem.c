@@ -756,7 +756,7 @@ static inline void _cache_op(unsigned int op,
 			const void *start, const void *end)
 {
 	/*
-	 * The dmac_xxx_range functions handle addresses and sizes that
+	 * The DMA cache operations handle addresses and sizes that
 	 * are not aligned to the cacheline size correctly.
 	 */
 	switch (_fixup_cache_range_op(op)) {
@@ -764,10 +764,10 @@ static inline void _cache_op(unsigned int op,
 		dmac_flush_range(start, end);
 		break;
 	case KGSL_CACHE_OP_CLEAN:
-		dmac_clean_range(start, end);
+		__dma_map_area(start, end - start, DMA_TO_DEVICE);
 		break;
 	case KGSL_CACHE_OP_INV:
-		dmac_inv_range(start, end);
+		__dma_unmap_area(start, end - start, DMA_FROM_DEVICE);
 		break;
 	}
 }
