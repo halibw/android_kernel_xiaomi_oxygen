@@ -361,9 +361,9 @@ free_irq_exit:
 		disable_irq(gpio_to_irq(fpc1020->irq_gpio));
 		devm_free_irq(dev, gpio_to_irq(fpc1020->irq_gpio), fpc1020);
 rst_gpio_exit:
-		devm_gpio_free(dev, fpc1020->rst_gpio);
+		devm_gpiod_put(dev, gpio_to_desc(fpc1020->rst_gpio));
 irq_gpio_exit:
-		devm_gpio_free(dev, fpc1020->irq_gpio);
+		devm_gpiod_put(dev, gpio_to_desc(fpc1020->irq_gpio));
 exit:
 		fpc1020->prepared = false;
 	} else {
